@@ -55,11 +55,18 @@ int main(int argc, char** argv) {
     double dur = std::atof(argv[3]);
     double off = std::atof(argv[4]);
     std::vector<unsigned char> patch(std::begin(PRO8_BASIC_PATCH), std::end(PRO8_BASIC_PATCH));
+    double bpm = 120.0;
+    int lfoSync = -1, lfoDiv = 4, wheel = -1, pressure = -1;
     for (int a = 5; a < argc; ++a) {
         const char* eq = std::strchr(argv[a], '=');
         if (!eq) continue;
         std::string key(argv[a], eq - argv[a]);
         double val = std::atof(eq + 1);
+        if (key == "_bpm") { bpm = val; continue; }
+        if (key == "_lfosync") { lfoSync = (int)std::lround(val); continue; }
+        if (key == "_lfod") { lfoDiv = (int)std::lround(val); continue; }
+        if (key == "_wheel") { wheel = (int)std::lround(val); continue; }
+        if (key == "_pressure") { pressure = (int)std::lround(val); continue; }
         for (const auto& f : FIELDS) {
             if (key != f.name) continue;
             if (f.cont) put16(patch, f.off, (int)std::lround(val * 65535.0));
@@ -70,7 +77,11 @@ int main(int argc, char** argv) {
     const double sr = 48000.0;
     void* e = p800_create(sr);
     p800_set_seed(e, 1);
+    if (lfoSync >= 0) p800_set_lfo_sync(e, lfoSync, lfoDiv);
+    p800_set_tempo(e, bpm);
     p800_set_patch(e, patch.data(), (int)patch.size());
+    if (wheel >= 0) p800_midi(e, 0xB0, 1, wheel);
+    if (pressure >= 0) p800_midi(e, 0xD0, pressure, 0);
     const int total = (int)std::lround(dur * sr);
     const int offS = (int)std::lround(off * sr);
     p800_midi(e, 0x90, note, 100);

@@ -1,4 +1,5 @@
 #include "Pro008Engine.h"
+#include "Pro008VoiceUtils.h"
 
 #include <algorithm>
 #include <cmath>
@@ -13,10 +14,16 @@ void Pro008Engine::prepare(double sampleRate, int /*maxBlockSize*/) noexcept
     dcAlpha_ = 1.0f / (1.0f + static_cast<float>(kTwoPi) * 10.0f * dt_);
     rcLfoPw_ = 1.0f - std::exp(-static_cast<float>(kTwoPi) * 14.0f * dt_);
     rcLfoNoise_ = 1.0f - std::exp(-static_cast<float>(kTwoPi) * 40.0f * dt_);
+    // One-pole noise LFO normalized to PRO8-main's target sd 0.36 at any sample rate.
+    // Uniform [-1, 1] has sd 1/sqrt(3); the filtered output has sd sqrt(rc / (2 - rc)).
+    static constexpr float kLfoNoiseSd = 0.36f;
+    static constexpr float kUniformSd = 0.577350269f;
+    lfoNoiseScale_ = kLfoNoiseSd / kUniformSd / std::sqrt(rcLfoNoise_ / (2.0f - rcLfoNoise_));
+    osSr_ = os2x_ ? sr_ * 2.0 : sr_;
+    osDt_ = static_cast<float>(1.0 / osSr_);
     for (int i = 0; i < kNumVoices; ++i)
-        voices_[i].prepare(sr_, i);
-    arp_.prepare(sr_);
-    arp_.setRandomSeed(0x00800800u);
+        voices_[i].prepare(osSr_, i);
+    os_.prepare(sr_);
     reset();
 }
 
@@ -37,8 +44,12 @@ void Pro008Engine::reset() noexcept
     globalRng_ = 0x123456789ABCDEF1ULL;
     dcX1L_ = dcY1L_ = dcX1R_ = dcY1R_ = 0.0f;
     for (auto& v : voices_) v.reset();
+    os_.reset();
     arp_.prepare(sr_);
     arp_.setRandomSeed(0x00800800u);
+    // Keep custom arp mask/latch/keySync; force syncArpConfig() to re-apply patch fields.
+    lastPatchArpMode_ = -1;
+    lastPatchArpOct_ = -1; lastPatchArpDiv_ = -1; lastPatchArpGate_ = -1.0f; lastPatchArpSwing_ = -1.0f;
     arpWasEnabled_ = false;
     activeVoices_.store(0, std::memory_order_relaxed);
     peakL_.store(0.0f, std::memory_order_relaxed);
@@ -56,7 +67,11 @@ float Pro008Engine::nextGlobalRng() noexcept
 
 void Pro008Engine::stepGlobalMod(float& outLfo, float& outLfoNoise, float& outLfoPw, float& outVibCents) noexcept
 {
-    const float fLfo = lfoHz(norm127(patch_.lfoFreq), patch_.lfoRange >= 0.5f);
+    static constexpr double kLfoBeats[11] = { 16.0, 8.0, 4.0, 2.0, 1.0, 0.75, 0.5, 1.0 / 3.0, 0.25, 1.0 / 6.0, 0.125 };
+    const int lfoDiv = std::clamp(static_cast<int>(std::lround(patch_.lfoDiv)), 0, 10);
+    const float fLfo = (patch_.lfoSync >= 0.5f)
+        ? static_cast<float>(bpm_ / 60.0 / kLfoBeats[lfoDiv])
+        : lfoHz(norm127(patch_.lfoFreq), patch_.lfoRange >= 0.5f);
     const int shape = std::clamp(static_cast<int>(std::round(patch_.lfoShape)), 0, 5);
     const float p = lfoPhase_;
     switch (shape)
@@ -75,7 +90,7 @@ void Pro008Engine::stepGlobalMod(float& outLfo, float& outLfoNoise, float& outLf
     if (static_cast<int>(lfoPhase_ * 2.0f) != prevHalf)
         lfoRand_ = nextGlobalRng();
 
-    lfoNoise_ = flushDenorm(lfoNoise_ + rcLfoNoise_ * (nextGlobalRng() - lfoNoise_));
+    lfoNoise_ = flushDenorm(lfoNoise_ + rcLfoNoise_ * (nextGlobalRng() * lfoNoiseScale_ - lfoNoise_));
     outLfoNoise = lfoNoise_;
     lfoPwSmooth_ = flushDenorm(lfoPwSmooth_ + rcLfoPw_ * (((shape == 4) ? lfoNoise_ : outLfo) - lfoPwSmooth_));
     outLfoPw = lfoPwSmooth_;
@@ -84,18 +99,36 @@ void Pro008Engine::stepGlobalMod(float& outLfo, float& outLfoNoise, float& outLf
     const float vt = (vibPhase_ < 0.5f) ? (4.0f * vibPhase_ - 1.0f) : (3.0f - 4.0f * vibPhase_);
     vibPhase_ += fVib * dt_;
     if (vibPhase_ >= 1.0f) vibPhase_ -= 1.0f;
-    outVibCents = vt * 700.0f * norm127(patch_.vibratoAmount);
+    const float wheel = norm127(patch_.modWheel);
+    const bool wheelToVib = std::lround(patch_.modWheelTarget) == 1;
+    outVibCents = vt * 700.0f * norm127(patch_.vibratoAmount) * (wheelToVib ? wheel : 1.0f);
 }
 
 void Pro008Engine::renderSamples(float* outL, float* right, int start, int count, float vol, float& pkL, float& pkR) noexcept
 {
-    for (int s = start; s < start + count; ++s)
+    const float panNorm = std::clamp((patch_.masterPan - 64.0f) / 64.0f, -1.0f, 1.0f);
+    const bool centerPan = std::fabs(panNorm) < 1.0e-5f;
+    const float panAng = (panNorm + 1.0f) * 0.7853981633974483f;
+    const float panL = centerPan ? 1.0f : std::cos(panAng) * 1.41421356237f;
+    const float panR = centerPan ? 1.0f : std::sin(panAng) * 1.41421356237f;
+
+    const int internalCount = os2x_ ? 2 * count : count;
+    // Libera inmediatamente cualquier voz cuya bit de voiceMask esté en 0 mientras suena.
+    const float voiceMask = patch_.voiceMask;
+    for (auto& v : voices_)
+        if (v.isGateOpen() && !voiceMaskEnabled(voiceMask, static_cast<int>(&v - &voices_[0]))) v.releaseNote();
+
+    int outIdx = start;
+    VoiceModInputs mod{};
+    for (int is = 0; is < internalCount; ++is)
     {
-        VoiceModInputs mod{};
-        stepGlobalMod(mod.lfo, mod.lfoNoise, mod.lfoPw, mod.vibratoCents);
-        mod.pitchBendNorm = pitchBend_;
-        mod.modWheel = norm127(patch_.modWheel);
-        mod.aftertouch = aftertouch_;
+        if (!os2x_ || (is % 2 == 0))
+        {
+            stepGlobalMod(mod.lfo, mod.lfoNoise, mod.lfoPw, mod.vibratoCents);
+            mod.pitchBendNorm = pitchBend_;
+            mod.modWheel = norm127(patch_.modWheel);
+            mod.aftertouch = aftertouch_;
+        }
 
         float sumL = 0.0f, sumR = 0.0f;
         for (auto& v : voices_)
@@ -109,17 +142,28 @@ void Pro008Engine::renderSamples(float* outL, float* right, int start, int count
             }
         }
 
-        const float yL = flushDenorm(dcAlpha_ * (dcY1L_ + sumL - dcX1L_));
-        dcX1L_ = sumL; dcY1L_ = yL;
-        const float yR = flushDenorm(dcAlpha_ * (dcY1R_ + sumR - dcX1R_));
-        dcX1R_ = sumR; dcY1R_ = yR;
+        const float yL = sumL * panL * vol;
+        const float yR = sumR * panR * vol;
+        float oL = yL, oR = yR;
+        bool emitted = true;
+        if (os2x_)
+        {
+            emitted = os_.pushStereo(yL, yR, oL, oR);
+            if (!emitted) continue; // wait for the second sample of the pair
+        }
 
-        const float finalL = fastTanh(yL * vol);
-        const float finalR = fastTanh(yR * vol);
-        outL[s] = std::isfinite(finalL) ? finalL : 0.0f;
-        right[s] = std::isfinite(finalR) ? finalR : 0.0f;
-        pkL = std::max(pkL, std::fabs(outL[s]));
-        pkR = std::max(pkR, std::fabs(right[s]));
+        const float y2L = flushDenorm(dcAlpha_ * (dcY1L_ + oL - dcX1L_));
+        dcX1L_ = oL; dcY1L_ = y2L;
+        const float y2R = flushDenorm(dcAlpha_ * (dcY1R_ + oR - dcX1R_));
+        dcX1R_ = oR; dcY1R_ = y2R;
+
+        const float finalL = fastTanh(y2L);
+        const float finalR = fastTanh(y2R);
+        outL[outIdx] = std::isfinite(finalL) ? finalL : 0.0f;
+        right[outIdx] = std::isfinite(finalR) ? finalR : 0.0f;
+        pkL = std::max(pkL, std::fabs(outL[outIdx]));
+        pkR = std::max(pkR, std::fabs(right[outIdx]));
+        ++outIdx;
     }
 }
 
@@ -133,11 +177,12 @@ void Pro008Engine::renderBlock(float* outL, float* outR, int numSamples) noexcep
 
     syncArpConfig();
 
-    abd::synth::Arpeggiator::NoteEvent evs[64];
+    abd::synth::GrooveArpeggiator::NoteEvent evs[64];
     int evCount = 0;
-    if (arp_.isActive() || arpWasEnabled_)
+    if (arp_.isActive() || arp_.hasSoundingNotes() || arpWasEnabled_)
     {
-        arp_.generate(numSamples, [&](const abd::synth::Arpeggiator::NoteEvent& ev)
+        arp_.setTransposeSemitones(static_cast<int>(patch_.transpose));
+        arp_.generate(numSamples, [&](const abd::synth::GrooveArpeggiator::NoteEvent& ev)
         {
             if (evCount < 64) evs[evCount++] = ev;
         });
