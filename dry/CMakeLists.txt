@@ -56,6 +56,22 @@ abd_add_synth_plugin(
     AU_SUBTYPE_CODE "PR08"
 )
 
+set(PRO008_ROM_BANK_SIDECAR "${PRO008_ROOT}/Roland_D50.abdbank")
+if(NOT EXISTS "${PRO008_ROM_BANK_SIDECAR}")
+    set(PRO008_ROM_BANK_SIDECAR "${PRO008_ROOT}/Tests/fixtures/Roland_D50.abdbank")
+endif()
+if(EXISTS "${PRO008_ROM_BANK_SIDECAR}")
+    foreach(_tgt IN ITEMS ABDPro008_Standalone ABDPro008_VST3 ABDPro008_CLAP)
+        if(TARGET ${_tgt})
+            add_custom_command(TARGET ${_tgt} POST_BUILD
+                COMMAND ${CMAKE_COMMAND} -E make_directory "$<TARGET_FILE_DIR:${_tgt}>/FactoryBanks/ABDPro008"
+                COMMAND ${CMAKE_COMMAND} -E copy_if_different "${PRO008_ROM_BANK_SIDECAR}" "$<TARGET_FILE_DIR:${_tgt}>/FactoryBanks/ABDPro008/Roland_D50.abdbank"
+                COMMENT "Staging Roland_D50.abdbank sidecar seed next to ${_tgt}"
+            )
+        endif()
+    endforeach()
+endif()
+
 if(WIN32 AND TARGET ABDPro008_Standalone AND EXISTS "${PRO008_ROOT}/Assets/icons/abdpro008.rc")
     target_sources(ABDPro008_Standalone PRIVATE "${PRO008_ROOT}/Assets/icons/abdpro008.rc")
 endif()
