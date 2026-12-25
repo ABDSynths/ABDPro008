@@ -37,9 +37,15 @@ def mixer_gain(u):
     return g if g > 0.0 else 0.0
 
 
-def pulse_duty(u):
-    # Measured linear decreasing 0.907 (u=0) -> 0.089 (u=1).
-    return _clamp(0.907 - 0.818 * _clamp(u), 0.05, 0.95)
+# 17 measured knots per oscillator (u=k/16), lut_pw_a / lut_pw_b.
+_PW_A = [0.9073, 0.8564, 0.8064, 0.7544, 0.7028, 0.6499, 0.5961, 0.5477, 0.4940,
+         0.4441, 0.3910, 0.3402, 0.2902, 0.2391, 0.1888, 0.1348, 0.0887]
+_PW_B = [0.9090, 0.8580, 0.8065, 0.7542, 0.7025, 0.6483, 0.5964, 0.5451, 0.4917,
+         0.4421, 0.3914, 0.3420, 0.2879, 0.2362, 0.1870, 0.1341, 0.0821]
+
+
+def pulse_duty(u, osc_b=False):
+    return _log_lut(_PW_B if osc_b else _PW_A, u)
 
 
 def noise_gain(u):
@@ -176,20 +182,35 @@ def lfo_freq_cents(u):
 
 
 def lfo_filter_oct(u):
-    # Puntos medidos en HW (fixups5 filter + campana shape_sin/rate_fast), interpolacion lineal.
-    # Sustituye a 5.585*u^1.169, que daba 4.03 en u=0.756 frente a 4.40 medido.
-    us = (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.756, 0.875, 1.0)
-    octs = (0.0, 0.49, 1.10, 1.77, 2.48, 3.70, 4.33, 4.40, 4.25, 4.96)
+    # LUT monótona PCHIP (fixups5 filter + campana shape_sin/rate_fast), sin el punto ruidoso
+    # (0.875, 4.25); mantiene 4.33/4.40 oct en u=0.75/0.756 (PCHIP en 0.875 ~ 4.82).
+    us = (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.756, 1.0)
+    octs = (0.0, 0.49, 1.10, 1.77, 2.48, 3.70, 4.33, 4.40, 4.96)
+    ms = (3.44, 4.347636, 5.10875, 5.515362, 7.180933, 6.647351, 7.999935, 4.873747, 0.0)
     uc = _clamp(u)
     for i in range(len(us) - 1):
         if uc <= us[i + 1]:
-            t = (uc - us[i]) / (us[i + 1] - us[i])
-            return octs[i] + t * (octs[i + 1] - octs[i])
+            h = us[i + 1] - us[i]
+            t = (uc - us[i]) / h
+            t2 = t * t
+            t3 = t2 * t
+            return ((2.0 * t3 - 3.0 * t2 + 1.0) * octs[i] + (t3 - 2.0 * t2 + t) * h * ms[i]
+                    + (-2.0 * t3 + 3.0 * t2) * octs[i + 1] + (t3 - t2) * h * ms[i + 1])
     return octs[-1]
 
 
+# LFO Amount -> PW depth (duty half-ptp): 9 measured knots (u=k/8, fixups5).
+_LFO_PW_DEPTH = [0.0, 0.0377, 0.0889, 0.1399, 0.1912, 0.2425, 0.2919, 0.3441, 0.3945]
+
+
+def lfo_pw_depth(u):
+    x = _clamp(u) * 8.0
+    i = min(7, int(x))
+    return _LFO_PW_DEPTH[i] + (x - i) * (_LFO_PW_DEPTH[i + 1] - _LFO_PW_DEPTH[i])
+
+
 def lfo_pw_duty_pp(u):
-    return 0.79 * _clamp(u)
+    return 2.0 * lfo_pw_depth(u)
 
 
 def filter_env_oct(u):
@@ -208,8 +229,8 @@ def unison_detune_cents(voice_slot, u):
 
 
 # ---- Pro008Osc.h ----
-def pw_high_law(u):
-    return pulse_duty(u)
+def pw_high_law(u, osc_b=False):
+    return pulse_duty(u, osc_b)
 
 
 if __name__ == "__main__":

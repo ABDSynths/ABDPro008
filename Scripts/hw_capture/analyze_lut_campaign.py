@@ -1186,15 +1186,17 @@ def extract(campaign_dir: pathlib.Path) -> dict:
                     "hz": round(modulation_rate(ts, ys, 0.2, 20.0)["hz"] or 0, 3)})
     if pts:
         luts["lfo_amount_filter_oct"] = pts
-    # pw: duty modulation
+    # pw: duty modulation (integer-number-of-periods window avoids estimator bias).
     pts = []
     for u16, tid in by_prefix("lut_lfo_amt_pw_"):
         a, sr = audio(tid)
         on, off = ev_ts(tid)
-        seg = a[int((on + 0.2) * sr): int((off - 0.05) * sr)]
-        w = int(0.02 * sr)
+        seg = a[int((on + 0.3) * sr): int((off - 0.2) * sr)]
+        f0, _ = spec_peak(seg, sr, 200.0, 320.0)
+        w = int(round(8.0 * sr / max(f0, 1.0)))
+        hop = max(1, int(0.01 * sr))
         duties = []
-        for i in range(0, len(seg) - w, w // 2):
+        for i in range(0, len(seg) - w, hop):
             s = seg[i:i + w]
             duties.append(float(np.mean((s - s.mean()) > 0)))
         duties = np.array(duties)
@@ -1556,10 +1558,10 @@ KEY_FINDINGS = """## Hallazgos clave de la campaña (resumen)
 13. **Poly-Mod FEnv→FreqA:** bipolar simétrico **±2880 cents** (span 5760 c, lineal, **720 c por paso de 1/8**), verificado en HW estático con Filter Env sostenido al máximo (fixups7, `pm7_fenv_*`: CC26 u16 0/16384/49151/65535 → 49.34/113.33/605.59/1373.79 Hz, base geométrica ~260.3 Hz; correlación lineal perfecta). Valores 2348/2350 c descartados. La tabla anterior de **~587 c/paso** (techo ±1336–1355 c) usaba una envolvente no sostenida (caída de la envolvente durante la captura) y queda solo como referencia histórica. Ley C++: `pmEnvAmt * 2880.0f * fe * fVelMod`. **Poly-Mod OscB→FreqA (fixups3, OscB Saw Free Freq=16384, f_B=92.5 Hz, level=32768):** centroide 454 Hz (u=0) → 483 (0.25) → 523 (0.5) → 575 (0.75) → 627 Hz (u=1), ancho RMS 547 → 567 → 583 → 615 → 639 Hz; cos vs u=0 cae a 0.23–0.27 desde u=0.25. **Poly-Mod OscB con OscB en baja frecuencia (fixups4, Free u=0 → f_B=32.75 Hz, OscB saw level=16384, OscA saw lvl=100):** FreqA: el pico dominante de Osc A sube 261.0 Hz (u=0) → 284.1 (0.25) → 327.7 (0.5) → 375.9 (0.75) → 430.7 Hz (u=1; 1.65×, +8.7 st), excursión del pico 0.006 → 0.110 oct a 32.7 Hz (=f_B), centroide 571 → 839 Hz, ancho RMS 716 → 860 Hz. Controles con CC27=65535: `osc_b_level=0` → 433.9 Hz (0.109 oct) y `level=32768` → 433.5 Hz (0.123 oct), igual que level=16384 → el Poly-Mod toma Osc B **pre-mezclador** (el nivel de mezcla no cambia la modulación; el ~0 c anterior era fallo del tracker de pitch con FM profunda, no falta de fuente). **OscB→VCF (fixups4, filtro estático cutoff=24576, res=32):** centroide 273.5 Hz (u=0) → 277.3 (0.125) → 293.3 (0.25) → 347.9 (0.5) → 390.0 (0.75) → 457.7 Hz (u=1; +0.74 oct), banda >500 Hz 5.1% → 33.0%, con fluctuación a 32.7 Hz (1.3–2.1 dB); control `osc_b_level=0` CC27=65535 → 452.2 Hz y 32.6% (igual que u=1) → confirma fuente pre-mezclador y descarta el 'no concluyente' previo (el estimador de fc por brillo HF fallaba con f_B baja).
 14. **Velocity→VCF:** sin efecto observable (centroide constante 261 Hz con filter_vel=127). **Velocity→VCA:** sí escala el nivel (ver tabla).
 15. **Keytrack:** half 5.97 st/oct, full 11.77 st/oct (≈6 y 12). **Keytrack Ref (CC78):** sin efecto medible en pitch (253–255 Hz en C1..C4).
-16. **Limitaciones de captura y notas históricas:** `Sync I`/presets SysEx dependen de firmware. Nota histórica de la campaña ya capturada (`pro800_lut_campaign_20261223`): algunas recetas LFO enviaron valores >127 en CC de 7 bits y el HW los enmascaró (&0x7F), por lo que `lfo_amt_*` usó LFO ~0.49 Hz real en vez de ~0.9, `mod_delay_*` 0.16 Hz y `vib_amt_*` speed=0; las recetas de `pro800_hw_recipes.py` ya están corregidas (`lfo_freq` y `vib_speed` van por `ccs_u16`, igual que `lut_lfo_rate`). `INIT_PATCH_CCS` ahora resetea también CC74/75/76 (LFO Dest Freq/Filter/PW): las tomas de fixups2 (`probe_fixups2.py`, `_probe_md.py` → grupo `mod_delay_vib3_*`) los resetean; las de la campaña original no. El AM de `lfo_rate_*`/`lfo_shape_*` de la campaña (637–672) no es tremolo VCA: la profundidad crece con el armónico (h1 9 %→h8 79 % p-p, pitch fijo ±7 c), es **LFO→Filter** por el switch físico CC75 ON en esa sesión (el INIT de campaña no enviaba 74/75/76 y el estado persiste entre tomas; 673–699 activan 74 y 691–699 el 76, así que 700–710 tienen los tres). Fixups8 (`probe_fixups8.py`, 15 tomas, 96 kHz mono) verifica en HW real: CC59 (AB/A/B/VCA) no enruta nada audible (CC59=99 con switches OFF = 0 modulación; 0/33/66/99 con CC74=64 modulan igual ambos osciladores); solo los switches CC74/75/76 (bits 1/2/4) enrutan LFO→Freq/Filter/PW y el pitch va a ambos osciladores con target AB. `Pro008MidiMap.h` ya no escribe `lfoDest` desde CC59; `Pro008Voice.cpp` aplica LFO→Freq a A+B cuando no hay bits 8/16. `vst_parity.py` reconstruye el estado persistente de los switches por sesión (inicial Filter ON) al comparar tomas de campaña. Sondas fixups3 (`probe_fixups3.py`, 61 tomas): la auto-oscilación sustituye la estimación por brillo HF del VCF env (que daba tiempos falsamente cortos); su techo ~17 kHz limita la excursión positiva con Cutoff alto, y la medición de vibrato por ciclo sesga el lado grave. `vst_parity.py` propaga la velocity real de cada receta con `--velocity` (el CLI de compare lo acepta aunque `--help compare` no lo liste). Fixups5 (`probe_fixups5.py`, 47 tomas) recaptura los 3 barridos LFO corregidos a 14-bit reales (`lut_lfo_amt_*`, `lut_mod_delay_*` sobre vibrato, `lut_vib_amt_*` con MW=127): LFO→Freq `lfoFreqCents`=3049.2·u^1.1225, LFO→VCF `lfoFilterOct`=5.585·u^1.169 (recalibrada 2026-12-25; antes 3.09·u^0.5913), LFO→PW duty ptp=0.79·u.
+16. **Limitaciones de captura y notas históricas:** `Sync I`/presets SysEx dependen de firmware. Nota histórica de la campaña ya capturada (`pro800_lut_campaign_20261223`): algunas recetas LFO enviaron valores >127 en CC de 7 bits y el HW los enmascaró (&0x7F), por lo que `lfo_amt_*` usó LFO ~0.49 Hz real en vez de ~0.9, `mod_delay_*` 0.16 Hz y `vib_amt_*` speed=0; las recetas de `pro800_hw_recipes.py` ya están corregidas (`lfo_freq` y `vib_speed` van por `ccs_u16`, igual que `lut_lfo_rate`). `INIT_PATCH_CCS` ahora resetea también CC74/75/76 (LFO Dest Freq/Filter/PW): las tomas de fixups2 (`probe_fixups2.py`, `_probe_md.py` → grupo `mod_delay_vib3_*`) los resetean; las de la campaña original no. El AM de `lfo_rate_*`/`lfo_shape_*` de la campaña (637–672) no es tremolo VCA: la profundidad crece con el armónico (h1 9 %→h8 79 % p-p, pitch fijo ±7 c), es **LFO→Filter** por el switch físico CC75 ON en esa sesión (el INIT de campaña no enviaba 74/75/76 y el estado persiste entre tomas; 673–699 activan 74 y 691–699 el 76, así que 700–710 tienen los tres). Fixups8 (`probe_fixups8.py`, 15 tomas, 96 kHz mono) verifica en HW real: CC59 (AB/A/B/VCA) no enruta nada audible (CC59=99 con switches OFF = 0 modulación; 0/33/66/99 con CC74=64 modulan igual ambos osciladores); solo los switches CC74/75/76 (bits 1/2/4) enrutan LFO→Freq/Filter/PW y el pitch va a ambos osciladores con target AB. `Pro008MidiMap.h` ya no escribe `lfoDest` desde CC59; `Pro008Voice.cpp` aplica LFO→Freq a A+B cuando no hay bits 8/16. `vst_parity.py` reconstruye el estado persistente de los switches por sesión (inicial Filter ON) al comparar tomas de campaña. Sondas fixups3 (`probe_fixups3.py`, 61 tomas): la auto-oscilación sustituye la estimación por brillo HF del VCF env (que daba tiempos falsamente cortos); su techo ~17 kHz limita la excursión positiva con Cutoff alto, y la medición de vibrato por ciclo sesga el lado grave. `vst_parity.py` propaga la velocity real de cada receta con `--velocity` (el CLI de compare lo acepta aunque `--help compare` no lo liste). Fixups5 (`probe_fixups5.py`, 47 tomas) recaptura los 3 barridos LFO corregidos a 14-bit reales (`lut_lfo_amt_*`, `lut_mod_delay_*` sobre vibrato, `lut_vib_amt_*` con MW=127): LFO→Freq `lfoFreqCents`=3049.2·u^1.1225, LFO→VCF `lfoFilterOct`=LUT monótona PCHIP de 9 knots (ver hallazgo 18), LFO→PW duty ptp=0.79·u.
 
 17. **Pie del VCF (corte real en u=0, sonda fixups9):** sonda controlada de sierra grave C1 (32.59 Hz) y C2 (65.4 Hz) con Res=0, Osc A saw, envolventes de amp/filtro con sustain al maximo; se mide la caida en dB de H1..H8 respecto a Cutoff=127 (CC15/CC87=65535) y se ajusta el modelo ladder `-40*log10(1+(k*f0/fc)^2)` (`probe_fixups9.py`, 49 tomas, 96 kHz mono, `hw_captures/pro800_fixups9_20261224`: grupos `vcfped_*` C2/id, `vcfped1_*` C1/id, repeticiones `vcfrep_*`, barridos `vcfmsb_*`/`vcflsb_*`). El HW no da ~230 Hz en u=0: el polo real medido es **~53 Hz en u=0** (C1 53.3/54.8/54.9 Hz en 3 repeticiones; C2 ~55 Hz), **75 Hz en u=0.03**, **72 Hz en u=0.06**, **114 Hz en u=0.10**, **133 Hz en u=0.15** (C2: 77/74/116/135 Hz). La ley C++ `cutoffHz` da 80.7/92.5/107.1/131.9/174.1 Hz y el VST efectivo ~1.033x ley (83 Hz en u=0). El HW cuantiza CC15: usa solo `CC15>>3` como nivel grueso (16 niveles; los 3 bits bajos de CC15 no cambian el polo: msb 0/1/2/4 -> 53-55 Hz, msb 8/12 -> 82 Hz, 16 -> 121, 24 -> 182, 32 -> 268, 48 -> 563, 64 -> 941 Hz) y CC87 interpola finamente entre niveles (msb=16: lsb 0/16/32/64/96/127 -> 122/130/136/148/165/178 Hz). Por eso los u16 con lsb intermedio dan polos no monotonos (u=0.03 -> 75 Hz, u=0.06 -> 72 Hz); con fine=0 el polo sigue los niveles 53.2/82/121/182... El pie real es mas oscuro que la ley en todo u<0.15 (ratio HW/ley 0.64-0.85). **Correccion probada y descartada:** se sustituyo `u<0.15` por una curva que une (0 -> 51.5 Hz, 0.0625 -> 79.4, 0.125 -> 117.1) y empalma suave con la ley en u=0.15 (el VST pasa a 52.7/81.3/120.8 Hz en msb 0/8/16 y las tomas de sonda C1 suben comp 64.9->98.8, 84.0->100.6, 91.1->100.8); paridad completa (62 tomas): aisladas 64.03->64.18 (+0.15), SysEx 66.34->65.98 (-0.36), total 64.70->64.70 (0.00): `sysex_preset_053` PWM I 72.2->68.8 (spec 85.5->75.9, level 92.5->61.6), `sysex_preset_004` Metallic I 93.0->90.0, `lut_flt_att_lin_fast_32768` 40.1->46.5, `lut_flt_dec_exp_fast_32768` 84.1->84.2. Sin mejora global -> no se aplica; `cutoffHz` conserva la ley calibrada y `VST_PARITY_REPORT_before_vcffoot_20261224.csv/.md` guarda la paridad base.
-18. **LFO Shape Sin (calibración 2026-12-25):** la forma real del seno HW medida por pitch modulation (`lut_lfo_amt_freq_*`, fixups5) es seno puro (h2/h1≈0.002–0.005, h3/h1≈0.001–0.005) con amplitud concordante con `lfoFreqCents` (VST 643/1400/2207/3046 c vs HW 675/1447/2221/2981 c en u=0.25/0.5/0.75/1); `sin(2πp)` en `Pro008Engine.cpp` ya es correcto. El exceso de brillo del VST en `lfo_shape_sin`/`lfo_rate_fast` era profundidad LFO→VCF insuficiente: la ley anterior `3.09·u^0.5913` daba VST p05 de centroide 1416 Hz vs HW 642 Hz (media 2364 vs 1962–2024 Hz). Nueva ley `lfoFilterOct(u)=5.585·u^1.169` (valores 0.49/1.11/1.77/2.48/3.24/3.93/4.03/4.78/5.59 oct en u=0.125/0.25/0.375/0.5/0.625/0.75/0.756/0.875/1.0). Validación fixups5 filter (composite): u=0.375 51.6→57.8, 0.5 44.9→58.5, 0.625 35.7→60.1, 0.75 34.8→61.1, 0.875 34.4→53.2, 1.0 27.4→60.6. En campaña `lut_lfo_shape_sin` 60.8→59.5 y `lut_lfo_rate_fast_32768` 56.8→56.4: mejora la correlación espectral (0.9977→0.9990) y el valle de centroide (1416→762 Hz vs HW 642 Hz), pero el compuesto lo domina la banda `sub` (ruido analógico flojo, ~−21 dB). En paridad, `lut_mod_delay_26214` usa la toma corregida de fixups5 (CC 14-bit reales, Mod Delay sobre vibrato VIB LFO2 a 33 Hz) en lugar de la toma de campaña (CC28=32768→0 por máscara 7-bit: LFO fast 0.145 Hz con los 3 switches ON; fase libre arbitraria al note-on; no es forma del seno)."""
+18. **LFO Shape Sin (calibración 2026-12-25):** la forma real del seno HW medida por pitch modulation (`lut_lfo_amt_freq_*`, fixups5) es seno puro (h2/h1≈0.002–0.005, h3/h1≈0.001–0.005) con amplitud concordante con `lfoFreqCents` (VST 643/1400/2207/3046 c vs HW 675/1447/2221/2981 c en u=0.25/0.5/0.75/1); `sin(2πp)` en `Pro008Engine.cpp` ya es correcto. El exceso de brillo del VST en `lfo_shape_sin`/`lfo_rate_fast` era profundidad LFO→VCF insuficiente: `lfoFilterOct` es una LUT monótona PCHIP de 9 knots (fixups5 filter + campaña `lfo_shape_sin`/`lfo_rate_fast`): se descartó el punto `(0.875, 4.25)` por ruido de medida (el audio bruto en `.875` tiene pico de corte p99 13.9 kHz/máx 21.7 kHz frente a 10.3/12.8 kHz en `.75`, sobre 687 Hz base), y la PCHIP conserva `u=0.0/0.125/0.25/0.375/0.5/0.625/0.75/0.756/1.0` → `0.0/0.49/1.10/1.77/2.48/3.70/4.33/4.40/4.96` oct (4.33/4.40 en 0.75/0.756; 4.82 en 0.875), monótona; implementada en `pro800_laws.py` y `Source/Dsp/Pro008Curves.h`. Validación dirigida fixups5 filter (render alineado a note-off): comp 59.7/57.3/64.1/57.9/49.7/55.8 en u=0.375/0.5/0.625/0.75/0.875/1.0; en u=0.875 sube 42.6→49.7 frente al LUT lineal previo (0.75/1.0 sin cambio: 57.9/55.8). Paridad completa (98 filas, 44 aisladas + 54 SysEx por fases, 0 errores): medias sin cambio (aisladas 64.5; SysEx attack 72.6/sustain 69.0/tail 51.2; total 64.37), porque ninguna toma de paridad tiene LFO→VCF en u>(0.756,1.0] (shape_sin/rate_fast usan u=0.756 exacto: 59.2/56.0; los SysEx con switch Filter tienen u=0.031/0.066). El compuesto de las tomas de campaña lo domina la banda `sub` (ruido analógico flojo, ~−21 dB). En paridad, `lut_mod_delay_26214` usa la toma corregida de fixups5 (CC 14-bit reales, Mod Delay sobre vibrato VIB LFO2 a 33 Hz) en lugar de la toma de campaña (CC28=32768→0 por máscara 7-bit: LFO fast 0.145 Hz con los 3 switches ON; fase libre arbitraria al note-on; no es forma del seno)."""
 
 
 PM_FENV_FREQA_VERIFIED_MD = [
@@ -1617,15 +1619,16 @@ def build_gap_report(luts: dict, out_md: pathlib.Path) -> dict:
         law = [laws.fine_b_cents(p["u"]) for p in pts]
         add("Osc B Fine (cents)", "cents", hw, law, _fit_stats([p["u"] for p in pts], hw, law))
     # PW
-    if "pw_a_duty" in luts:
-        pts = luts["pw_a_duty"]
-        hw = [p["duty_high"] for p in pts]
-        law_d = [laws.pulse_duty(p["u"]) for p in pts]
-        law_h = [laws.pw_high_law(p["u"]) for p in pts]
-        st1 = _fit_stats([p["u"] for p in pts], hw, law_d)
-        st2 = _fit_stats([p["u"] for p in pts], hw, law_h)
-        add("Pulse Width A duty vs pulseDuty()", "%", hw, law_d, st1)
-        add("Pulse Width A duty vs pwHighLaw()", "%", hw, law_h, st2)
+    for name, osc_b, label in (("pw_a_duty", False, "A"), ("pw_b_duty", True, "B")):
+        if name in luts:
+            pts = luts[name]
+            hw = [p["duty_high"] for p in pts]
+            law_d = [laws.pulse_duty(p["u"], osc_b) for p in pts]
+            law_h = [laws.pw_high_law(p["u"], osc_b) for p in pts]
+            st1 = _fit_stats([p["u"] for p in pts], hw, law_d)
+            st2 = _fit_stats([p["u"] for p in pts], hw, law_h)
+            add(f"Pulse Width {label} duty vs pulseDuty()", "%", hw, law_d, st1)
+            add(f"Pulse Width {label} duty vs pwHighLaw()", "%", hw, law_h, st2)
     # Mixer
     for name, prefix, lawfn, label in (("mixer_osc_a_gain_db", "lut_mix_a_", laws.mixer_gain, "mixerGain()"),
                                        ("mixer_osc_b_gain_db", "lut_mix_b_", laws.mixer_gain, "mixerGain()"),
@@ -1840,12 +1843,13 @@ def build_gap_report(luts: dict, out_md: pathlib.Path) -> dict:
 
     # VCF Cutoff: no se incluye en antes/después. La LUT de self-osc se descartó (ver hallazgo 2):
     # el polinomio de paso se mantiene porque la paridad VST valida el filtrado real.
-    if "pw_a_duty" in luts:
-        pts = luts["pw_a_duty"]; us = [p["u"] for p in pts]; hw = [p["duty_high"] for p in pts]
-        def _old_pw(u):
-            s = u * u * (3.0 - 2.0 * u)
-            return laws._clamp(0.919 + (0.0734 - 0.919) * s, 0.04, 0.96)
-        add_cmp("Pulse Width A duty", "frac", us, hw, [_old_pw(u) for u in us], [laws.pulse_duty(u) for u in us])
+    for key, label, osc_b in (("pw_a_duty", "Pulse Width A duty", False), ("pw_b_duty", "Pulse Width B duty", True)):
+        if key in luts:
+            pts = luts[key]; us = [p["u"] for p in pts]; hw = [p["duty_high"] for p in pts]
+            def _old_pw(u):
+                s = u * u * (3.0 - 2.0 * u)
+                return laws._clamp(0.919 + (0.0734 - 0.919) * s, 0.04, 0.96)
+            add_cmp(label, "frac", us, hw, [_old_pw(u) for u in us], [laws.pulse_duty(u, osc_b) for u in us])
     if "mixer_noise_gain_db" in luts:
         pts = [p for p in luts["mixer_noise_gain_db"]["points"] if p["u"] >= 0.11]
         hw_db = np.array([p["rms_dbfs"] for p in pts]); rel = hw_db - hw_db.max()
@@ -1898,7 +1902,7 @@ def build_gap_report(luts: dict, out_md: pathlib.Path) -> dict:
         pts = [p for p in luts["lfo_amount_pw_duty"] if p["u"] > 0]
         us = [p["u"] for p in pts]; hw = [p["duty_ptp"] for p in pts]
         add_cmp("LFO Amount -> PW (duty ptp)", "frac", us, hw,
-                [0.84 * u for u in us], [laws.lfo_pw_duty_pp(u) for u in us])
+                [0.84 * u for u in us], [laws.lfo_pw_duty_pp(u) for u in us])  # 0.84 = antigua escala 0.42 por lado
     if "vib_amount_isolated" in luts:
         pts = [p for p in luts["vib_amount_isolated"] if p["u16"] > 0]
         us = [p["u"] for p in pts]; hw = [p["depth_high_side_cents"] for p in pts]

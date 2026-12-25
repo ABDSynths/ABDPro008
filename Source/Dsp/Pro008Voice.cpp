@@ -30,7 +30,7 @@ void Pro008Voice::prepare(double sampleRate, int voiceIndex) noexcept
 
 void Pro008Voice::reset() noexcept
 {
-    note_ = -1; vel_ = 0.0f; gate_ = false; age_ = 0; unisonSlot_ = -1;
+    note_ = -1; vel_ = 0.0f; velPow115_ = 0.0f; gate_ = false; age_ = 0; unisonSlot_ = -1;
     stealSec_ = 0.0f; pendNote_ = -1; pendVel_ = 0.0f; pendUnisonSlot_ = -1;
     pitch_ = 60.0f; pitchTarget_ = 60.0f; glideRate_ = 0.0f; timeOnSec_ = 0.0f; pitchCvInit_ = false;
     phA_ = 0.0f; phB_ = 0.25f; vcaCvSmooth_ = 0.0f; noiseState_ = 0.0f; oscAPrev_ = 0.0f;
@@ -64,6 +64,7 @@ void Pro008Voice::startNote(int midiNote, float velocity01, float lastPitch,
 
     note_ = midiNote;
     vel_ = std::clamp(velocity01, 0.0f, 1.0f);
+    velPow115_ = std::pow(vel_, 1.15f);
     gate_ = true;
     age_ = ageStamp;
     unisonSlot_ = unisonSlot;
@@ -132,29 +133,27 @@ void Pro008Voice::renderSample(const Pro008Patch& patch, const Pro008Calibration
             pitch_ += (pitchTarget_ > pitch_) ? step : -step;
     }
 
-    const bool aExp = patch.ampEnvShape >= 0.5f;
-    const bool aSlow = patch.ampEnvSpeed >= 0.5f;
+    const bool aExp = patch.ampEnvShape >= 0.5f, aSlow = patch.ampEnvSpeed >= 0.5f;
     const float aeRaw = ampEnv_.tick(
         dt_,
-        envAttackSec(norm127(patch.ampAttack), aSlow, aExp) * cal.envTimeScale,
-        envDecaySec(norm127(patch.ampDecay), aSlow, aExp) * cal.envTimeScale,
-        sustainLevel(norm127(patch.ampSustain)),
-        envReleaseSec(norm127(patch.ampRelease), aSlow, aExp) * cal.envTimeScale,
+        mod.hasBlockCache ? mod.ampA : envAttackSec(norm127(patch.ampAttack), aSlow, aExp) * cal.envTimeScale,
+        mod.hasBlockCache ? mod.ampD : envDecaySec(norm127(patch.ampDecay), aSlow, aExp) * cal.envTimeScale,
+        mod.hasBlockCache ? mod.ampS : sustainLevel(norm127(patch.ampSustain)),
+        mod.hasBlockCache ? mod.ampR : envReleaseSec(norm127(patch.ampRelease), aSlow, aExp) * cal.envTimeScale,
         aExp);
     const float aeCv = vcaCvChain(aeRaw, ampEnv_.stage() == Pro008Env::Stage::Attack);
 
-    const bool fExp = patch.filterEnvShape >= 0.5f;
-    const bool fSlow = patch.filterEnvSpeed >= 0.5f;
+    const bool fExp = patch.filterEnvShape >= 0.5f, fSlow = patch.filterEnvSpeed >= 0.5f;
     const float fe = filtEnv_.tick(
         dt_,
-        envAttackSec(norm127(patch.filterAttack), fSlow, fExp, true) * cal.envTimeScale,
-        envDecaySec(norm127(patch.filterDecay), fSlow, fExp, true) * cal.envTimeScale,
-        norm127(patch.filterSustain),
-        envReleaseSec(norm127(patch.filterRelease), fSlow, fExp, true) * cal.envTimeScale,
+        mod.hasBlockCache ? mod.filtA : envAttackSec(norm127(patch.filterAttack), fSlow, fExp, true) * cal.envTimeScale,
+        mod.hasBlockCache ? mod.filtD : envDecaySec(norm127(patch.filterDecay), fSlow, fExp, true) * cal.envTimeScale,
+        mod.hasBlockCache ? mod.filtS : norm127(patch.filterSustain),
+        mod.hasBlockCache ? mod.filtR : envReleaseSec(norm127(patch.filterRelease), fSlow, fExp, true) * cal.envTimeScale,
         fExp,
         false);
 
-    const float mdSec = modDelaySec(norm127(patch.modDelay));
+    const float mdSec = mod.hasBlockCache ? mod.mdSec : modDelaySec(norm127(patch.modDelay));
     float mdFactor = 1.0f;
     if (mdSec > 1.0e-4f)
         mdFactor = std::clamp((timeOnSec_ - 0.655f * mdSec) / (0.69f * mdSec), 0.0f, 1.0f);
@@ -193,12 +192,12 @@ void Pro008Voice::renderSample(const Pro008Patch& patch, const Pro008Calibration
     const bool lfoToFreqA = lf && ((oscBits & 8) != 0), lfoToFreqB = lf && ((oscBits & 16) != 0);
     const bool lfoToFilter = (lfoMask & 2) != 0, lfoToPw = (lfoMask & 4) != 0;
 
-    const float pwMod = lfoToPw ? (mod.lfoPw * lfoDepth * 0.395f) : 0.0f;
-    const float dutyA = std::clamp(pulseDuty(norm127(patch.oscAPulseWidth)) + pwMod, 0.085f, 0.91f);
-    const float dutyB = std::clamp(pulseDuty(norm127(patch.oscBPulseWidth)) + pwMod, 0.085f, 0.91f);
+    const float pwMod = lfoToPw ? (mod.lfoPw * lfoPwDepth(lfoDepth)) : 0.0f;
+    const float dutyA = std::clamp((mod.hasBlockCache ? mod.baseDutyA : pulseDuty(norm127(patch.oscAPulseWidth))) + pwMod, 0.08f, 0.91f);
+    const float dutyB = std::clamp((mod.hasBlockCache ? mod.baseDutyB : pulseDuty(norm127(patch.oscBPulseWidth), true)) + pwMod, 0.08f, 0.91f);
 
-    float centsA = commonCents + oscFreqCents(static_cast<int>(std::lround(patch.oscAFreqMode)), norm127(patch.oscAFreq)) + spreadAmt * (tol.pitchCents + drift_.getOsc1PitchDrift() * 100.0f) + (lfoToFreqA ? lfoCents : 0.0f) + vintageDetuneA;
-    float centsB = commonCents + oscFreqCents(static_cast<int>(std::lround(patch.oscBFreqMode)), norm127(patch.oscBFreq)) + fineBCents(norm127(patch.oscBFineFreq)) + spreadAmt * (-0.7f * tol.pitchCents + drift_.getOsc2PitchDrift() * 100.0f) + (lfoToFreqB ? lfoCents : 0.0f) + vintageDetuneB;
+    float centsA = commonCents + (mod.hasBlockCache ? mod.oscACents : oscFreqCents(static_cast<int>(std::lround(patch.oscAFreqMode)), norm127(patch.oscAFreq))) + spreadAmt * (tol.pitchCents + drift_.getOsc1PitchDrift() * 100.0f) + (lfoToFreqA ? lfoCents : 0.0f) + vintageDetuneA;
+    float centsB = commonCents + (mod.hasBlockCache ? mod.oscBCents : oscFreqCents(static_cast<int>(std::lround(patch.oscBFreqMode)), norm127(patch.oscBFreq)) + fineBCents(norm127(patch.oscBFineFreq))) + spreadAmt * (-0.7f * tol.pitchCents + drift_.getOsc2PitchDrift() * 100.0f) + (lfoToFreqB ? lfoCents : 0.0f) + vintageDetuneB;
     if (!pitchCvInit_) { pitchCvA_ = centsA; pitchCvB_ = centsB; pitchCvInit_ = true; }
     pitchCvA_ = flushDenorm(pitchCvA_ + rcCv_ * (centsA - pitchCvA_));
     pitchCvB_ = flushDenorm(pitchCvB_ + rcCv_ * (centsB - pitchCvB_));
@@ -214,10 +213,10 @@ void Pro008Voice::renderSample(const Pro008Patch& patch, const Pro008Calibration
     // Poly-mod from the advanced Osc B phase.
     const bool sawA = patch.oscASaw >= 0.5f, triA = patch.oscATri >= 0.5f, rectA = patch.oscARect >= 0.5f;
     const float fVelMod = 1.0f - norm127(patch.filterVelocity) * (1.0f - vel_);
-    const float pmU = norm127(patch.polyModOscB);
-    const float pmOscB = std::clamp(pmU * (-0.19816f + pmU * (5.89233f + pmU * (-11.62466f + pmU * (10.51813f - 3.57456f * pmU)))), 0.0f, 1.013f);
-    const float pmFiltAmt = std::pow(pmU, 1.25f);
-    const float pmEnvAmt = (norm127(patch.polyModFilterEnv) - 0.5f) * 2.0f;
+    const float pmU = mod.hasBlockCache ? mod.pmU : norm127(patch.polyModOscB);
+    const float pmOscB = mod.hasBlockCache ? mod.pmOscB : std::clamp(pmU * (-0.19816f + pmU * (5.89233f + pmU * (-11.62466f + pmU * (10.51813f - 3.57456f * pmU)))), 0.0f, 1.013f);
+    const float pmFiltAmt = mod.hasBlockCache ? mod.pmFiltAmt : std::pow(pmU, 1.25f);
+    const float pmEnvAmt = mod.hasBlockCache ? mod.pmEnvAmt : (norm127(patch.polyModFilterEnv) - 0.5f) * 2.0f;
     float pmFreqSrc = 0.0f, pmFiltSrc = 0.0f;
     polyModSources(phB_, sawB, triB, rectB, dutyB, pmU, pmFreqSrc, pmFiltSrc);
     if (patch.polyModDestFreqA >= 0.5f)
@@ -239,11 +238,9 @@ void Pro008Voice::renderSample(const Pro008Patch& patch, const Pro008Calibration
 
     // Filter cutoff in octaves around knob law: bipolar Filter Env Amount, no dead zone.
     // Measured self-osc excursion: -4.83 oct (u=0) .. +5.15 oct (u=1), 0 at u=0.5.
-    const float fenvU = norm127(patch.filterEnvAmount) - 0.5f;
-    const float envOct = fenvU * 2.0f * (fenvU < 0.0f ? 4.83f : 5.15f) * fe * fVelMod;
-    const int ktMode = std::clamp(static_cast<int>(std::round(patch.filterKeyTrack)), 0, 2);
-    const float ktFactor = (ktMode == 2) ? 0.981f : (ktMode == 1 ? 0.498f : 0.0f);
-    const float kbdRef = 24.0f + 12.0f * std::clamp(std::round(patch.filterKeyTrackRef), 0.0f, 5.0f);
+    const float envOct = (mod.hasBlockCache ? mod.fenvScale : [&]() { const float u = norm127(patch.filterEnvAmount) - 0.5f; return u * 2.0f * (u < 0.0f ? 4.83f : 5.15f); }()) * fe * fVelMod;
+    const float ktFactor = mod.hasBlockCache ? mod.ktFactor : [&]() { const int m = std::clamp(static_cast<int>(std::round(patch.filterKeyTrack)), 0, 2); return (m == 2) ? 0.981f : (m == 1 ? 0.498f : 0.0f); }();
+    const float kbdRef = mod.hasBlockCache ? mod.kbdRef : (24.0f + 12.0f * std::clamp(std::round(patch.filterKeyTrackRef), 0.0f, 5.0f));
     float cvOct = envOct + ktFactor * ((pitch_ - kbdRef) / 12.0f);
     if (lfoToFilter) cvOct += lfoFilterOct(lfoDepth) * lfoSignal;
     if (bt == 2) cvOct += 0.93f * mod.pitchBendNorm * (pbSemis / 12.0f);
@@ -255,13 +252,13 @@ void Pro008Voice::renderSample(const Pro008Patch& patch, const Pro008Calibration
     // lut_pm_fenv_vcf_* is flat for CC26 0..65535; lut_pm_oscb_vcf_* follows CC27). Filter Env
     // reaches the VCF only through filterEnvAmount, as in the Prophet-5 P-MOD FILT switch.
     const float pmOct = (patch.polyModDestFilter >= 0.5f) ? (pmFiltAmt * pmFiltSrc) : 0.0f;
-    const float baseCut = cutoffHz(norm127(patch.filterCutoff), cal.cutoffScale);
+    const float baseCut = mod.hasBlockCache ? mod.baseCut : cutoffHz(norm127(patch.filterCutoff), cal.cutoffScale);
     const float voiceCut = baseCut * std::exp2(cvFiltered + pmOct) * (1.0f + spreadAmt * (tol.cutoffFactor - 1.0f)) * vintageCutoff;
     const float res01 = std::clamp(norm127(patch.filterResonance) * cal.resonanceScale * (1.0f + spreadAmt * (tol.resFactor - 1.0f)), 0.0f, 1.0f);
 
     const float filtered = vcf_.processSample(mix, voiceCut, res01);
 
-    const float aVelMod = 1.0f - norm127(patch.ampVelocity) * (1.0f - std::pow(vel_, 1.15f));
+    const float aVelMod = 1.0f - norm127(patch.ampVelocity) * (1.0f - velPow115_);
     float vca = aeCv * aVelMod * stealGain;
     const float vcaAtAmt = norm127(patch.vcaAftertouch) * mod.aftertouch;
     vca *= (patch.vcaAftertouchPolarity >= 0.5f) ? std::max(0.0f, 1.0f - vcaAtAmt) : (1.0f + vcaAtAmt);

@@ -120,6 +120,34 @@ void Pro008Engine::renderSamples(float* outL, float* right, int start, int count
 
     int outIdx = start;
     VoiceModInputs mod{};
+    {
+        const bool aExp = patch_.ampEnvShape >= 0.5f, aSlow = patch_.ampEnvSpeed >= 0.5f;
+        const bool fExp = patch_.filterEnvShape >= 0.5f, fSlow = patch_.filterEnvSpeed >= 0.5f;
+        mod.hasBlockCache = true;
+        mod.ampA = envAttackSec(norm127(patch_.ampAttack), aSlow, aExp) * cal_.envTimeScale;
+        mod.ampD = envDecaySec(norm127(patch_.ampDecay), aSlow, aExp) * cal_.envTimeScale;
+        mod.ampS = sustainLevel(norm127(patch_.ampSustain));
+        mod.ampR = envReleaseSec(norm127(patch_.ampRelease), aSlow, aExp) * cal_.envTimeScale;
+        mod.filtA = envAttackSec(norm127(patch_.filterAttack), fSlow, fExp, true) * cal_.envTimeScale;
+        mod.filtD = envDecaySec(norm127(patch_.filterDecay), fSlow, fExp, true) * cal_.envTimeScale;
+        mod.filtS = norm127(patch_.filterSustain);
+        mod.filtR = envReleaseSec(norm127(patch_.filterRelease), fSlow, fExp, true) * cal_.envTimeScale;
+        mod.mdSec = modDelaySec(norm127(patch_.modDelay));
+        mod.baseDutyA = pulseDuty(norm127(patch_.oscAPulseWidth));
+        mod.baseDutyB = pulseDuty(norm127(patch_.oscBPulseWidth), true);
+        mod.oscACents = oscFreqCents(static_cast<int>(std::lround(patch_.oscAFreqMode)), norm127(patch_.oscAFreq));
+        mod.oscBCents = oscFreqCents(static_cast<int>(std::lround(patch_.oscBFreqMode)), norm127(patch_.oscBFreq)) + fineBCents(norm127(patch_.oscBFineFreq));
+        mod.pmU = norm127(patch_.polyModOscB);
+        mod.pmOscB = std::clamp(mod.pmU * (-0.19816f + mod.pmU * (5.89233f + mod.pmU * (-11.62466f + mod.pmU * (10.51813f - 3.57456f * mod.pmU)))), 0.0f, 1.013f);
+        mod.pmFiltAmt = std::pow(mod.pmU, 1.25f);
+        mod.pmEnvAmt = (norm127(patch_.polyModFilterEnv) - 0.5f) * 2.0f;
+        mod.baseCut = cutoffHz(norm127(patch_.filterCutoff), cal_.cutoffScale);
+        const float fenvU = norm127(patch_.filterEnvAmount) - 0.5f;
+        mod.fenvScale = fenvU * 2.0f * (fenvU < 0.0f ? 4.83f : 5.15f);
+        const int ktMode = std::clamp(static_cast<int>(std::round(patch_.filterKeyTrack)), 0, 2);
+        mod.ktFactor = (ktMode == 2) ? 0.981f : (ktMode == 1 ? 0.498f : 0.0f);
+        mod.kbdRef = 24.0f + 12.0f * std::clamp(std::round(patch_.filterKeyTrackRef), 0.0f, 5.0f);
+    }
     for (int is = 0; is < internalCount; ++is)
     {
         if (!os2x_ || (is % 2 == 0))

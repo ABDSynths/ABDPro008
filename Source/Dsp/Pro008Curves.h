@@ -65,12 +65,6 @@ struct Pro008Calibration
     return g > 0.0f ? g : 0.0f;
 }
 
-// Pulse width duty (high fraction): measured linear decreasing 0.907 (u=0) -> 0.089 (u=1).
-[[nodiscard]] inline float pulseDuty(float u) noexcept
-{
-    return std::clamp(0.907f - 0.818f * std::clamp(u, 0.0f, 1.0f), 0.05f, 0.95f);
-}
-
 // Noise pot level: measured curve is a linear ramp (0 dB at u=1, ~-27 dB at u=0.125), zero ~u=0.09.
 [[nodiscard]] inline float noiseGain(float u) noexcept
 {
@@ -85,6 +79,25 @@ struct Pro008Calibration
     const int i = std::min(15, static_cast<int>(x));
     const float t = x - static_cast<float>(i);
     return y[i] + t * (y[i + 1] - y[i]);
+}
+
+// Pulse width duty A/B: 17 measured knots (u=k/16) per oscillator (lut_pw_a/b).
+[[nodiscard]] inline float pulseDuty(float u, bool oscB = false) noexcept
+{
+    static constexpr float kA[17] = { 0.9073f, 0.8564f, 0.8064f, 0.7544f, 0.7028f, 0.6499f, 0.5961f, 0.5477f, 0.4940f,
+                                      0.4441f, 0.3910f, 0.3402f, 0.2902f, 0.2391f, 0.1888f, 0.1348f, 0.0887f };
+    static constexpr float kB[17] = { 0.9090f, 0.8580f, 0.8065f, 0.7542f, 0.7025f, 0.6483f, 0.5964f, 0.5451f, 0.4917f,
+                                      0.4421f, 0.3914f, 0.3420f, 0.2879f, 0.2362f, 0.1870f, 0.1341f, 0.0821f };
+    return logLut17(oscB ? kB : kA, u);
+}
+
+// LFO Amount -> PW depth (duty half-ptp): 9 measured knots (u=k/8, fixups5).
+[[nodiscard]] inline float lfoPwDepth(float u) noexcept
+{
+    static constexpr float kDepth[9] = { 0.0f, 0.0377f, 0.0889f, 0.1399f, 0.1912f, 0.2425f, 0.2919f, 0.3441f, 0.3945f };
+    const float x = std::clamp(u, 0.0f, 1.0f) * 8.0f;
+    const int i = std::min(7, static_cast<int>(x));
+    return kDepth[i] + (x - static_cast<float>(i)) * (kDepth[i + 1] - kDepth[i]);
 }
 
 // Oscillator Free pot mode: 17 measured knots (u=k/16), cents rel. C3 (u=0.5 = 0 c; -3594..+3594 c).
@@ -243,17 +256,18 @@ inline constexpr float kVcfEnvRel[4] = { 0.766f, 0.778f, 0.967f, 0.977f };
 }
 
 // LFO Amount -> VCF (octaves peak, sine shape): measured HW filter sweep (fixups5 filter + campaign
-// shape_sin/rate_fast), linear interpolation. The power fit 5.585*u^1.169 missed the mid range
-// (3.93/4.03 vs 4.33/4.40 oct at u=0.75/0.756) and made the VST too bright in the centroid valley.
+// shape_sin/rate_fast), PCHIP monotone; drops noisy (0.875, 4.25), keeps 4.33/4.40 at 0.75/0.756.
 [[nodiscard]] inline float lfoFilterOct(float u) noexcept
 {
-    static constexpr float kU[10]   = { 0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.756f, 0.875f, 1.0f };
-    static constexpr float kOct[10] = { 0.0f, 0.49f, 1.10f, 1.77f, 2.48f, 3.70f, 4.33f, 4.40f, 4.25f, 4.96f };
+    static constexpr float kU[9] = { 0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.756f, 1.0f };
+    static constexpr float kOct[9] = { 0.0f, 0.49f, 1.10f, 1.77f, 2.48f, 3.70f, 4.33f, 4.40f, 4.96f };
+    static constexpr float kM[9] = { 3.44f, 4.347636f, 5.10875f, 5.515362f, 7.180933f, 6.647351f, 7.999935f, 4.873747f, 0.0f };
     const float uc = std::clamp(u, 0.0f, 1.0f);
     int i = 0;
-    while (i < 8 && uc > kU[i + 1]) ++i;
-    const float t = (uc - kU[i]) / (kU[i + 1] - kU[i]);
-    return kOct[i] + t * (kOct[i + 1] - kOct[i]);
+    while (i < 7 && uc > kU[i + 1]) ++i;
+    const float h = kU[i + 1] - kU[i], t = (uc - kU[i]) / h, t2 = t * t, t3 = t2 * t;
+    return (2.0f * t3 - 3.0f * t2 + 1.0f) * kOct[i] + (t3 - 2.0f * t2 + t) * h * kM[i]
+         + (-2.0f * t3 + 3.0f * t2) * kOct[i + 1] + (t3 - t2) * h * kM[i + 1];
 }
 
 // Unison Detune spread: measured 8-voice span ~205 c plateau from u~0.35 (pair +-25.6 c).

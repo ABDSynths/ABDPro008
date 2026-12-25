@@ -23,6 +23,12 @@ ROOT = pathlib.Path(__file__).resolve().parents[2]
 CLI = pathlib.Path(r"D:/desarrollos/ABDSynths/ABDAudioLab/build/ABDAudioLab_Cli_artefacts/Release/ABDAudioLab_Cli.exe")
 VST3 = ROOT / "build-dry" / "Release" / "ABDPro008.vst3"
 
+# Ventana SysEx: la nota sostenida C3 se deduce del manifiesto (note-on/note-off).
+# Ataque = primeros 0.50 s tras note-on (o 40 % del hold si es mas corto);
+# sostenido = resto hasta note-off; cola = note-off hasta 0.05 s antes del siguiente evento.
+SYSEX_ATTACK_S = 0.50
+SYSEX_TAIL_GUARD_S = 0.05
+
 # Mapa kSpecs(posicion) -> indice real de parametro VST (vst3 inspect, build #816)
 POS_TO_VST = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 54, 55, 56, 57, 58, 59, 60, 68, 69, 70, 71, 72, 17, 18, 61, 62, 51, 52, 73, 74, 75, 76, 63, 53, 64, 65, 66, 30, 77, 78, 79, 80, 81, 31, 67, 82]
 
@@ -316,6 +322,80 @@ def slice_wav(src: pathlib.Path, dst: pathlib.Path, t0: float, t1: float) -> Non
     sf.write(str(dst), a[int(t0 * sr): int(t1 * sr)], sr, subtype="FLOAT")
 
 
+def slice_wav_file(a: np.ndarray, sr: int, t0: float, t1: float, dst: pathlib.Path) -> None:
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(dst), a[int(round(t0 * sr)): int(round(t1 * sr))], sr, subtype="FLOAT")
+
+
+def run_compare_wavs(ref_wav: pathlib.Path, cand_wav: pathlib.Path) -> dict:
+    cmd = [str(CLI), "compare", "--ref", str(ref_wav), "--cand", str(cand_wav),
+           "--align", "--normalize-gain", "--format", "json", "--fail-on", "none"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    txt = r.stdout
+    j = txt.find("{")
+    if j < 0:
+        return {"error": (r.stderr or txt)[:400]}
+    try:
+        return json.loads(txt[j:])
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"json parse: {exc}"}
+
+
+def render_vst_wav(out_wav: pathlib.Path, note: int, velocity: int, params: dict[int, float],
+                   dur_s: float, note_off_s: float, sr: int) -> dict:
+    out_wav.parent.mkdir(parents=True, exist_ok=True)
+    cmd = [str(CLI), "vst3", "render", "--plugin", str(VST3), "--out", str(out_wav),
+           "--format", "json", "--midi-note", str(int(note)), "--velocity", str(int(velocity)),
+           "--dur-sec", f"{dur_s:.6f}", "--note-off-sec", f"{note_off_s:.6f}", "--sr", str(int(sr))]
+    for idx in sorted(params):
+        cmd += ["--param", f"{idx}={params[idx]:.6f}"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    txt = r.stdout
+    j = txt.find("{")
+    if j < 0:
+        return {"error": (r.stderr or txt)[:400]}
+    try:
+        jd = json.loads(txt[j:])
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"json parse: {exc}"}
+    hw = jd.get("hw", jd)
+    if hw.get("valid") is False or hw.get("error"):
+        return {"error": str(hw.get("error") or "vst3 render invalido")[:400]}
+    return jd
+
+
+def pick_sustained_note(events: list[dict]) -> tuple[int, int, float, float]:
+    """Nota C3 (note 60, vel 100) con mayor hold; fallback a la nota 60 o al mayor par."""
+    open_on: dict[int, dict] = {}
+    pairs: list[tuple[int, int, float, float]] = []
+    for e in sorted(events or [], key=lambda x: float(x.get("t", 0.0))):
+        typ = e.get("type")
+        n = int(e.get("note", 60))
+        if typ == "note_on":
+            open_on[n] = e
+        elif typ == "note_off" and n in open_on:
+            on = open_on.pop(n)
+            pairs.append((n, int(on.get("velocity", 100)), float(on["t"]), float(e["t"])))
+    if not pairs:
+        return 60, 100, 1.0, 3.0
+    c3 = [p for p in pairs if p[0] == 60 and p[1] == 100] or [p for p in pairs if p[0] == 60] or pairs
+    return max(c3, key=lambda p: p[3] - p[2])
+
+
+def sysex_phase_windows(rec: dict, wav_dur: float):
+    """Devuelve note, vel, hold, ventanas relativas (al note-on) y absolutas (en la toma)."""
+    events = rec.get("events") or []
+    note, vel, t_on, t_off = pick_sustained_note(events)
+    hold = max(0.05, t_off - t_on)
+    atk = min(SYSEX_ATTACK_S, 0.4 * hold)
+    nexts = [float(e.get("t", 0.0)) for e in events if float(e.get("t", 0.0)) > t_off + 1e-6]
+    tail_end = (min(nexts) - SYSEX_TAIL_GUARD_S) if nexts else wav_dur
+    tail_end = min(wav_dur, max(t_off + 0.05, tail_end))
+    rel = {"attack": (0.0, atk), "sustain": (atk, hold), "tail": (hold, hold + (tail_end - t_off))}
+    abs_win = {"attack": (t_on, t_on + atk), "sustain": (t_on + atk, t_off), "tail": (t_off, tail_end)}
+    return note, vel, hold, rel, abs_win
+
+
 def main() -> int:
     campaign = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "hw_captures" / "pro800_lut_campaign_20261223"
     out_dir = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / "hw_captures" / "reports"
@@ -384,7 +464,8 @@ def main() -> int:
         sc = score_from_compare(res["hw"])
         rows.append({"preset_id": tid, "preset_name": tid, "block": "isolated", **sc})
 
-    # 2) Corpus SysEx (18 presets de fábrica): recorte nota sostenida C3 (1.0..3.0 s)
+    # 2) Corpus SysEx (18 presets de fábrica): ventana alineada a note-on/note-off,
+    # separada en ataque, sostenido y cola. El VST se renderiza con el mismo note-off.
     syx = ROOT / "DOCS" / "PRO-800_Presets_v1-4-4.syx"
     if syx.is_dir():
         cands = sorted(syx.glob("*.syx"))
@@ -402,17 +483,38 @@ def main() -> int:
         if rec.get("clipped"):
             rows.append({"preset_id": tid, "preset_name": pname, "block": "sysex", "error": "clipped"})
             continue
-        sl = tmp / f"{tid}_sustain.wav"
-        slice_wav(rec["_dir"] / rec["wav"], sl, 1.0, 3.0)
+        hw, sr = sf.read(str(rec["_dir"] / rec["wav"]), dtype="float32")
+        if hw.ndim > 1:
+            hw = hw.mean(axis=1)
+        note, vel, hold, rel_win, abs_win = sysex_phase_windows(rec, len(hw) / sr)
         params = sysex_to_params(slots[prog])
-        res = run_compare(sl, 60, params)
-        if "error" in res:
-            rows.append({"preset_id": tid, "preset_name": pname,
-                         "block": "sysex", "error": res["error"]})
+        tail_dur = abs_win["tail"][1] - abs_win["tail"][0]
+        vst_full = tmp / f"{tid}_vst.wav"
+        rr = render_vst_wav(vst_full, note, vel, params, hold + tail_dur, hold, sr)
+        if "error" in rr:
+            rows.append({"preset_id": tid, "preset_name": pname, "block": "sysex", "error": rr["error"]})
             continue
-        sc = score_from_compare(res["hw"])
-        rows.append({"preset_id": tid, "preset_name": pname,
-                     "block": "sysex", **sc})
+        va, vsr = sf.read(str(vst_full), dtype="float32")
+        if va.ndim > 1:
+            va = va.mean(axis=1)
+        if int(round(vsr)) != int(round(sr)):
+            rows.append({"preset_id": tid, "preset_name": pname, "block": "sysex",
+                         "error": f"sr VST {vsr} != HW {sr}"})
+            continue
+        for phase in ("attack", "sustain", "tail"):
+            r0, r1 = rel_win[phase]
+            h0, h1 = abs_win[phase]
+            hw_seg = tmp / f"{tid}_{phase}_hw.wav"
+            vst_seg = tmp / f"{tid}_{phase}_vst.wav"
+            slice_wav_file(hw, sr, h0, h1, hw_seg)
+            slice_wav_file(va, vsr, r0, r1, vst_seg)
+            res = run_compare_wavs(hw_seg, vst_seg)
+            block = f"sysex_{phase}"
+            if "error" in res:
+                rows.append({"preset_id": tid, "preset_name": pname, "block": block, "error": res["error"]})
+                continue
+            sc = score_from_compare(res["hw"])
+            rows.append({"preset_id": tid, "preset_name": pname, "block": block, **sc})
 
     # 3) Escribir CSV + MD
     ok_rows = [r for r in rows if "error" not in r]
@@ -431,6 +533,7 @@ def main() -> int:
     md.append(f"- Generado: {dt.datetime.now().isoformat()}")
     md.append(f"- VST3: `{VST3}`")
     md.append("- Herramienta: `ABDAudioLab_Cli compare --ref <hw.wav> --cand-vst3 ... --align --normalize-gain --midi-note N --velocity V --param idx=norm`")
+    md.append("- SysEx: el VST se renderiza con `vst3 render --sr <sr> --dur-sec <hold+cola> --note-off-sec <hold>` y cada fase se compara como WAV con `compare --ref <hw_fase.wav> --cand <vst_fase.wav> --align --normalize-gain`.")
     md.append("- La velocity real de cada receta (primer `note_on` del manifiesto) se propaga al render del VST con `--velocity`; el corpus SysEx usa velocity 100 (nota sostenida C3).")
     md.append("- `lut_mod_delay_26214`: se compara la toma corregida de fixups5 (`pro800_fixups5_20261224`, CC 14-bit reales, Mod Delay sobre el vibrato VIB LFO2 a 33 Hz) en vez de la toma de campana, que envio CC28=32768 por CC de 7 bits (HW &0x7F=0 -> LFO fast 0.145 Hz) con los switches Freq|Filter|PW ON: el LFO libre tiene fase arbitraria al note-on. `vst_parity.py` sigue reconstruyendo CC28&0x7F=0 y los switches persistentes para las demas tomas de campana.")
     md.append("- Score compuesto = 0.40·espectro(5 bandas) + 0.20·correlación envolvente + 0.20·nivel(RMS/peak) + 0.20·ESR.")
@@ -439,7 +542,7 @@ def main() -> int:
     if missing:
         md.append(f"- Tomas aisladas no encontradas en la campaña: `{', '.join(missing)}`")
         md.append("")
-    for block, title in (("isolated", "Tomas aisladas por bloque"), ("sysex", "Corpus SysEx (18 presets de fábrica, nombres resueltos del .syx, nota sostenida C3)")):
+    for block, title in (("isolated", "Tomas aisladas por bloque"),):
         sub = [r for r in ok_rows if r["block"] == block]
         errs = [r for r in rows if r["block"] == block and "error" in r]
         md.append(f"## {title}")
@@ -457,11 +560,41 @@ def main() -> int:
             md.append("")
             md.append(f"- Con error ({len(errs)}): " + "; ".join(f"{e['preset_id']}: {e['error']}" for e in errs[:6]))
         md.append("")
+    md.append("## Corpus SysEx (18 presets de fábrica, ventana alineada a note-on/note-off)")
+    md.append("")
+    md.append(f"- Ventana por eventos del manifiesto: C3 sostenida (mayor hold entre note_on/note_off de note 60 vel 100); "
+              f"ataque = [note_on, note_on + min({SYSEX_ATTACK_S:.2f} s, 0.40·hold)]; sostenido = [fin ataque, note_off]; "
+              f"cola = [note_off, min(siguiente evento − {SYSEX_TAIL_GUARD_S:.2f} s, fin del wav)].")
+    md.append("")
+    for phase, phase_title in (("attack", "Ataque"), ("sustain", "Sostenido"), ("tail", "Cola")):
+        block = f"sysex_{phase}"
+        sub = [r for r in ok_rows if r["block"] == block]
+        errs = [r for r in rows if r["block"] == block and "error" in r]
+        md.append(f"### {phase_title} (`{phase}`)")
+        md.append("")
+        md.append("| ID | Nombre | Spec | Env | Level | ESR | Wave corr | ESR dB | RMS Δ dB | Peak Δ dB | Centroid Δ Hz | Composite |")
+        md.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        for r in sub:
+            md.append(f"| {r['preset_id']} | {r['preset_name']} | {r['spec_score']} | {r['env_score']} | {r['level_score']} | {r['esr_score']} | "
+                      f"{r['wave_corr']} | {r['esr_db']} | {r['rms_delta_db']} | {r['peak_delta_db']} | {r['centroid_delta_hz']} | {r['composite']} |")
+        if sub:
+            comps = [r["composite"] for r in sub]
+            bands = [r["bands_mean_abs_db"] for r in sub]
+            md.append("")
+            md.append(f"- Media composite: **{np.mean(comps):.1f}** | mediana: {np.median(comps):.1f} | min: {min(comps):.1f} | max: {max(comps):.1f} | bandas medias: {np.mean(bands):.2f} dB (n={len(sub)})")
+        if errs:
+            md.append("")
+            md.append(f"- Con error ({len(errs)}): " + "; ".join(f"{e['preset_id']}: {e['error']}" for e in errs[:6]))
+        md.append("")
+    sysex_errs = [r for r in rows if r["block"] == "sysex" and "error" in r]
+    if sysex_errs:
+        md.append(f"- SysEx con error de render ({len(sysex_errs)}): " + "; ".join(f"{e['preset_id']}: {e['error']}" for e in sysex_errs[:6]))
+        md.append("")
     md.append("## Lectura de resultados")
     md.append("")
     md.append("- `wave_corr` baja (<0.9) indica desalineación de fase/forma de onda: normal en un emulador con oscilador libre (fase no sincronizada con el hardware).")
     md.append("- `esr_db` y `spec_score` son las métricas discriminantes de timbre; `rms_delta_db`/`peak_delta_db` comparan niveles tras normalizar ganancia.")
-    md.append("- Los presets SysEx se comparan solo en la nota sostenida C3 (1.0–3.0 s) con el patch decodificado de `PRO-800_Presets_v1-4-4.syx` aplicado como parámetros del VST3; el nombre de cada preset se lee del campo de nombre del parche en el `.syx` (d[150:166], `PRO-800_SysEx_Reference.md` §5.6), buscado por el número de slot capturado (0–91).")
+    md.append(f"- Los presets SysEx se comparan por fases en la nota sostenida C3 (note_on/note_off tomados del manifiesto; en este corpus note 60 vel 100, hold 1.80 s) con el patch decodificado de `PRO-800_Presets_v1-4-4.syx` aplicado como parámetros del VST3; el ataque son los primeros {SYSEX_ATTACK_S:.2f} s, el sostenido va hasta el note_off y la cola hasta {SYSEX_TAIL_GUARD_S:.2f} s antes del siguiente evento. El nombre de cada preset se lee del campo de nombre del parche en el `.syx` (d[150:166], `PRO-800_SysEx_Reference.md` §5.6), buscado por el número de slot capturado (0–91).")
     r50 = next((r for r in ok_rows if r["preset_id"] == "lut_vel_vca_050"), None)
     if r50:
         md.append(f"- **Velocidad→VCA a vel=50:** ahora se pasa `--velocity 50` (velocity real de la receta) al render del VST: "
@@ -473,7 +606,8 @@ def main() -> int:
     (out_dir / "VST_PARITY_REPORT.md").write_text("\n".join(md), encoding="utf-8")
     print(f"Parity: {len(ok_rows)} ok, {len(rows) - len(ok_rows)} con error -> {out_dir / 'VST_PARITY_REPORT.md'}")
     for r in ok_rows:
-        print(f"  {r['preset_id']:<38} comp={r['composite']:5.1f} esr={r['esr_db']:5.2f} rmsD={r['rms_delta_db']:5.2f} bandsD={r['bands_mean_abs_db']:5.2f} corr={r['wave_corr']:.3f}")
+        pid = r["preset_id"] if r["block"] == "isolated" else f"{r['preset_id']}[{r['block'].split('_', 1)[1]}]"
+        print(f"  {pid:<44} comp={r['composite']:5.1f} esr={r['esr_db']:5.2f} rmsD={r['rms_delta_db']:5.2f} bandsD={r['bands_mean_abs_db']:5.2f} corr={r['wave_corr']:.3f}")
     for r in rows:
         if "error" in r:
             print("  ERR", r["preset_id"], r["error"][:200])
