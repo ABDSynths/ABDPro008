@@ -101,7 +101,7 @@ void Pro008Engine::stepGlobalMod(float& outLfo, float& outLfoNoise, float& outLf
     if (vibPhase_ >= 1.0f) vibPhase_ -= 1.0f;
     const float wheel = norm127(patch_.modWheel);
     const bool wheelToVib = std::lround(patch_.modWheelTarget) == 1;
-    outVibCents = vt * 700.0f * norm127(patch_.vibratoAmount) * (wheelToVib ? wheel : 1.0f);
+    outVibCents = vt * vibratoDepthCents(norm127(patch_.vibratoAmount)) * (wheelToVib ? wheel : 1.0f);
 }
 
 void Pro008Engine::renderSamples(float* outL, float* right, int start, int count, float vol, float& pkL, float& pkR) noexcept

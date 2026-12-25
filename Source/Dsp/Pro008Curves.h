@@ -65,38 +65,35 @@ struct Pro008Calibration
     return g > 0.0f ? g : 0.0f;
 }
 
+// Pulse width duty (high fraction): measured linear decreasing 0.907 (u=0) -> 0.089 (u=1).
 [[nodiscard]] inline float pulseDuty(float u) noexcept
 {
-    return std::clamp(0.075f + 0.845f * u, 0.05f, 0.95f);
+    return std::clamp(0.907f - 0.818f * std::clamp(u, 0.0f, 1.0f), 0.05f, 0.95f);
 }
 
+// Noise pot level: measured curve is a linear ramp (0 dB at u=1, ~-27 dB at u=0.125), zero ~u=0.09.
 [[nodiscard]] inline float noiseGain(float u) noexcept
 {
-    if (u <= 1.0e-4f) return 0.0f;
-    return 0.36f * std::pow(std::clamp(u, 0.0f, 1.0f), 2.2f);
+    const float g = (std::clamp(u, 0.0f, 1.0f) - 0.09f) / 0.91f;
+    return g > 0.0f ? 0.36f * g : 0.0f;
 }
 
-// Oscillator Free pot mode: PRO8-main FREE_CENTS table (full ~7-octave range) plus -14 c trim.
+// Continuous log-linear interpolation over 17 equally spaced knots (u = k/16).
+[[nodiscard]] inline float logLut17(const float* y, float u) noexcept
+{
+    const float x = std::clamp(u, 0.0f, 1.0f) * 16.0f;
+    const int i = std::min(15, static_cast<int>(x));
+    const float t = x - static_cast<float>(i);
+    return y[i] + t * (y[i + 1] - y[i]);
+}
+
+// Oscillator Free pot mode: 17 measured knots (u=k/16), cents rel. C3 (u=0.5 = 0 c; -3594..+3594 c).
 [[nodiscard]] inline float freeCents(float u) noexcept
 {
-    struct Pt { float x; float y; };
-    static constexpr Pt kFree[] = {
-        { 0.0f, -3436.6f }, { 2048.0f, -3226.7f }, { 4095.9f, -3019.4f }, { 6143.9f, -2814.9f },
-        { 8191.9f, -2613.9f }, { 10239.8f, -2434.7f }, { 12287.8f, -2225.5f }, { 14335.8f, -1999.3f },
-        { 16383.8f, -1773.9f }, { 18431.7f, -1552.7f }, { 20479.7f, -1329.2f }, { 22527.7f, -1106.8f },
-        { 24575.6f, -880.8f }, { 26623.6f, -658.0f }, { 28671.6f, -433.5f }, { 30719.5f, -209.8f },
-        { 32767.5f, 12.9f }, { 34815.5f, 234.7f }, { 36863.4f, 460.1f }, { 38911.4f, 685.0f },
-        { 40959.4f, 908.9f }, { 43007.3f, 1128.0f }, { 45055.3f, 1352.0f }, { 47103.3f, 1577.8f },
-        { 49151.2f, 1802.8f }, { 51199.2f, 2023.7f }, { 53247.2f, 2246.9f }, { 55295.2f, 2469.3f },
-        { 57343.1f, 2695.1f }, { 59391.1f, 2917.4f }, { 61439.1f, 3141.6f }, { 63487.0f, 3364.8f },
-        { 65535.0f, 3587.4f },
-    };
-    const float v = std::clamp(u, 0.0f, 1.0f) * 65535.0f;
-    int i = 1;
-    while (i < 32 && v > kFree[i].x) ++i;
-    const float x0 = kFree[i - 1].x, x1 = kFree[i].x;
-    const float t = (x1 > x0) ? std::clamp((v - x0) / (x1 - x0), 0.0f, 1.0f) : 0.0f;
-    return kFree[i - 1].y + t * (kFree[i].y - kFree[i - 1].y) - 14.0f;
+    static constexpr float kCents[17] = {
+        -3593.5f, -3135.5f, -2694.2f, -2237.3f, -1796.1f, -1340.6f, -891.3f, -440.3f, 0.0f,
+        459.3f, 901.6f, 1357.5f, 1796.5f, 2252.5f, 2703.6f, 3153.6f, 3594.0f };
+    return logLut17(kCents, u);
 }
 
 // 0 = Free, 1 = Semi (24 detents, +/-12 semitones), 2 = Oct (7 zones, +/-3 octaves).
@@ -120,31 +117,44 @@ struct Pro008Calibration
     return fb > 0.0f ? (fb / 32767.0f) * 25.5f : (fb / 32768.0f) * 22.0f;
 }
 
-// Cutoff knob -> pole frequency (Hz). Log-quartic fit to measured -12 dB / self-oscillation
-// points, clamped at the analog CV ceiling. Max deviation < 2.5 % over MIDI 0..120.
+// Cutoff knob -> filter pole frequency (Hz). Polynomial calibrated to the hardware passband
+// response (parity-validated). The 17-knot self-oscillation LUT was rejected: hardware
+// self-oscillation (res max) sits ~0.7-0.9 oct below the small-signal cutoff, so using it
+// as cutoffHz made normal filtering too dark/quiet (VST parity SysEx fell ~10 pts).
 [[nodiscard]] inline float cutoffHz(float u, float calScale = 1.0f) noexcept
 {
     static constexpr float c[5] = { 4.390308f, 4.370989f, 6.415463f, -9.993078f, 5.541415f };
     const float uc = std::clamp(u, 0.0f, 1.0f);
-    const float u2 = uc * uc;
-    const float u4 = u2 * u2;
-    const float u8 = u4 * u4;
-    const float rawLog = polyEval(c, 5, uc) + u8 * (0.06f + 0.18f * u4);
-    return std::min(36000.0f, std::exp(rawLog)) * calScale;
+    const float u2 = uc * uc, u4 = u2 * u2, u8 = u4 * u4;
+    return std::min(36000.0f, std::exp(polyEval(c, 5, uc) + u8 * (0.06f + 0.18f * u4))) * calScale;
+    // Pie del VCF (sonda de sierra C1/C2, hallazgo 17 de CURVE_GAP_REPORT): polo real HW ~53 Hz en u=0.
+    // Se probó a corregir u<0.15 (52/81/121 Hz); paridad 62 tomas 64.70->64.70 (aisl. +0.15, SysEx -0.36,
+    // PWM I 72.2->68.8), sin mejora global: se descarta y se conserva la ley calibrada.
 }
 
-// Envelope segment times (full-scale linear segment, seconds). Piecewise log-cubic fits
-// to measured Fast/Slow attack, decay and release across the knob range.
-[[nodiscard]] inline float envAttackSec(float u, bool slow) noexcept
+// Envelope time rescale vs base fits: [0]=exp_fast, [1]=exp_slow, [2]=lin_fast, [3]=lin_slow.
+// VCA from measured 10-90 % (u>=0.35); VCF from fixups3 self-oscillation pitch f(t).
+inline constexpr float kVcaEnvAtt[4] = { 0.753f, 0.741f, 0.783f, 0.767f };
+inline constexpr float kVcaEnvDec[4] = { 0.766f, 0.782f, 0.883f, 0.769f };
+inline constexpr float kVcaEnvRel[4] = { 0.750f, 0.755f, 0.821f, 0.864f };
+inline constexpr float kVcfEnvAtt[4] = { 0.788f, 0.778f, 0.800f, 0.779f };
+inline constexpr float kVcfEnvDec[4] = { 0.787f, 0.770f, 1.001f, 0.970f };
+inline constexpr float kVcfEnvRel[4] = { 0.766f, 0.778f, 0.967f, 0.977f };
+
+// Envelope segment times (seconds) rescaled to measured hardware. Piecewise log-cubic base fits
+// (Fast/Slow); expShape picks the shape factor, vcf=true uses the VCF self-osc factors.
+[[nodiscard]] inline float envAttackSec(float u, bool slow, bool expShape = true, bool vcf = false) noexcept
 {
     static constexpr float fLo[4] = { -5.950660f, 5.590634f, 18.957506f, -29.648418f };
     static constexpr float fHi[4] = { -7.486645f, 13.300945f, -4.935301f, -0.416169f };
     static constexpr float sLo[4] = { -5.534072f, 20.402447f, -26.650725f, 14.631896f };
     static constexpr float sHi[4] = { -5.516709f, 13.198486f, -4.729225f, -0.534158f };
-    return slow ? piecewiseLog3(sLo, sHi, 0.5f, u) : piecewiseLog3(fLo, fHi, 0.5f, u);
+    const float t = slow ? piecewiseLog3(sLo, sHi, 0.5f, u) : piecewiseLog3(fLo, fHi, 0.5f, u);
+    const int k = (expShape ? 0 : 2) + (slow ? 1 : 0);
+    return t * (vcf ? kVcfEnvAtt[k] : kVcaEnvAtt[k]);
 }
 
-[[nodiscard]] inline float envDecaySec(float u, bool slow) noexcept
+[[nodiscard]] inline float envDecaySec(float u, bool slow, bool expShape = true, bool vcf = false) noexcept
 {
     static constexpr float fLo[4] = { -6.805198f, 10.607491f, 9.251070f, -23.542479f };
     static constexpr float fHi[4] = { -7.297970f, 12.410602f, -3.659837f, -0.990933f };
@@ -153,16 +163,20 @@ struct Pro008Calibration
     const float t = slow ? piecewiseLog3(sLo, sHi, 0.5f, u) : piecewiseLog3(fLo, fHi, 0.5f, u);
     // Measured high-end trim; leaves the grid at u<=0.95 untouched.
     const float h = std::clamp((u - 0.95f) / 0.05f, 0.0f, 1.0f);
-    return t * (1.0f + h * h * (slow ? 0.002f : 0.040f));
+    const float tt = t * (1.0f + h * h * (slow ? 0.002f : 0.040f));
+    const int k = (expShape ? 0 : 2) + (slow ? 1 : 0);
+    return tt * (vcf ? kVcfEnvDec[k] : kVcaEnvDec[k]);
 }
 
-[[nodiscard]] inline float envReleaseSec(float u, bool slow) noexcept
+[[nodiscard]] inline float envReleaseSec(float u, bool slow, bool expShape = true, bool vcf = false) noexcept
 {
     static constexpr float fLo[4] = { -4.080442f, 0.709537f, 0.177659f, 21.157609f };
     static constexpr float fHi[4] = { -2.833584f, -5.431139f, 19.746971f, -11.004312f };
     static constexpr float sLo[4] = { -4.483656f, 10.442331f, 3.958210f, -15.131691f };
     static constexpr float sHi[4] = { -5.467943f, 13.018638f, -4.510718f, -0.624766f };
-    return slow ? piecewiseLog3(sLo, sHi, 0.5f, u) : piecewiseLog3(fLo, fHi, 0.375f, u);
+    const float t = slow ? piecewiseLog3(sLo, sHi, 0.5f, u) : piecewiseLog3(fLo, fHi, 0.375f, u);
+    const int k = (expShape ? 0 : 2) + (slow ? 1 : 0);
+    return t * (vcf ? kVcfEnvRel[k] : kVcaEnvRel[k]);
 }
 
 // Sustain knob -> amplitude. Dead zone below ~8 %, short ramp to 12.5 %, then linear.
@@ -195,25 +209,64 @@ struct Pro008Calibration
     return std::exp(polyEval(c, 4, std::clamp(u, 0.0f, 1.0f)));
 }
 
+// Mod Delay (vibrato fade t50): measured fixups2 curve, 11 knots, log-linear interpolation.
 [[nodiscard]] inline float modDelaySec(float u) noexcept
 {
-    static constexpr float c[4] = { -2.347775f, 10.186524f, -10.313143f, 4.776979f };
-    const float uc = std::clamp(u, 0.0f, 1.0f);
-    return uc * std::exp(polyEval(c, 4, uc));
+    static constexpr float kT[11] = { 0.0f, 0.09f, 0.21f, 0.28f, 0.57f, 1.09f,
+                                      2.01f, 3.78f, 4.98f, 9.25f, 16.22f };
+    const float x = std::clamp(u, 0.0f, 1.0f) * 10.0f;
+    const int i = std::min(9, static_cast<int>(x));
+    const float t = x - static_cast<float>(i);
+    if (i == 0) return kT[1] * x;
+    const float a = std::log(kT[i]), b = std::log(kT[i + 1]);
+    return std::exp(a + t * (b - a));
 }
 
+// Glide time rescaled to fixups2 measurements (measured/law factor ~1.57-1.60).
 [[nodiscard]] inline float glideSec(float u) noexcept
 {
     static constexpr float c[6] = { -6.051866f, 44.148379f, -161.264787f, 301.513463f, -260.571450f, 83.837024f };
     const float uc = std::clamp(u, 0.0f, 1.0f);
-    return uc * std::exp(polyEval(c, 6, uc));
+    return 1.575f * uc * std::exp(polyEval(c, 6, uc));
 }
 
+// Vibrato depth (cents, peak): fixups3 isolated measurement ~6100 c at u=1.
+[[nodiscard]] inline float vibratoDepthCents(float u) noexcept
+{
+    return 6025.0f * std::clamp(u, 0.0f, 1.0f);
+}
+
+// LFO Amount -> Osc Freq (cents peak, fixups5 14-bit sweep) and -> VCF (octaves peak).
+[[nodiscard]] inline float lfoFreqCents(float u) noexcept
+{
+    return 3049.2f * std::pow(std::clamp(u, 0.0f, 1.0f), 1.1225f);
+}
+
+// LFO Amount -> VCF (octaves peak, sine shape): measured HW filter sweep (fixups5 filter + campaign
+// shape_sin/rate_fast), linear interpolation. The power fit 5.585*u^1.169 missed the mid range
+// (3.93/4.03 vs 4.33/4.40 oct at u=0.75/0.756) and made the VST too bright in the centroid valley.
+[[nodiscard]] inline float lfoFilterOct(float u) noexcept
+{
+    static constexpr float kU[10]   = { 0.0f, 0.125f, 0.25f, 0.375f, 0.5f, 0.625f, 0.75f, 0.756f, 0.875f, 1.0f };
+    static constexpr float kOct[10] = { 0.0f, 0.49f, 1.10f, 1.77f, 2.48f, 3.70f, 4.33f, 4.40f, 4.25f, 4.96f };
+    const float uc = std::clamp(u, 0.0f, 1.0f);
+    int i = 0;
+    while (i < 8 && uc > kU[i + 1]) ++i;
+    const float t = (uc - kU[i]) / (kU[i + 1] - kU[i]);
+    return kOct[i] + t * (kOct[i + 1] - kOct[i]);
+}
+
+// Unison Detune spread: measured 8-voice span ~205 c plateau from u~0.35 (pair +-25.6 c).
+// At u=0 the hardware keeps a residual analog spread (peaks span 9.1 c, lut_unison_detune_00000);
+// it fades out as the user detune takes over (span 9.1 c for 2..8 voices).
 [[nodiscard]] inline float unisonDetuneCents(int voiceSlot, float u) noexcept
 {
     const int pair = (voiceSlot & 7) / 2;
     const float sign = ((voiceSlot & 1) == 0) ? 1.0f : -1.0f;
-    return sign * static_cast<float>(pair + 1) * 102.8f * std::clamp(u, 0.0f, 1.0f);
+    const float eff = std::min(1.0f, std::clamp(u, 0.0f, 1.0f) / 0.35f);
+    const float user = sign * static_cast<float>(pair + 1) * 25.6f * eff;
+    const float resid = sign * static_cast<float>(4 - pair) * 1.1375f * (1.0f - eff);
+    return user + resid;
 }
 
 [[nodiscard]] inline VoiceTolerance voiceTolerance(int voiceIdx) noexcept

@@ -65,10 +65,41 @@ def resolve_audio_in(selector: str | None) -> int:
     raise RuntimeError(f"Dispositivo de audio de entrada no encontrado: {selector}")
 
 
+# Coarse CC (8..42) -> fine/LSB CC (fw 1.4.6 table, mirrors Pro008MidiMap.h fineCcToCoarse).
+def coarse_to_fine(cc: int) -> int | None:
+    if 8 <= cc <= 23:
+        return cc + 72
+    if 24 <= cc <= 37:
+        return cc + 76
+    if 39 <= cc <= 42:
+        return cc + 75
+    return None
+
+
+def send_param_u16(port, channel0: int, coarse_cc: int, u16_0_65535: int) -> None:
+    """Send an exact 14-bit value: MSB first, then LSB (MSB=(u16>>9)&0x7F, LSB=(u16>>2)&0x7F)."""
+    u16 = max(0, min(65535, int(u16_0_65535)))
+    val14 = min(16383, (u16 + 2) >> 2)
+    msb = (val14 >> 7) & 0x7F
+    lsb = val14 & 0x7F
+    port.send(mido.Message("control_change", channel=channel0, control=int(coarse_cc), value=msb))
+    time.sleep(0.0015)
+    fine = coarse_to_fine(int(coarse_cc))
+    if fine is not None:
+        port.send(mido.Message("control_change", channel=channel0, control=fine, value=lsb))
+        time.sleep(0.0015)
+
+
 def _send_cc_dict(port, channel0: int, ccs: dict[int, int]) -> None:
     for cc_num, val in ccs.items():
-        port.send(mido.Message("control_change", channel=channel0, control=int(cc_num), value=int(val) & 0x7F))
+        cc = int(cc_num)
+        port.send(mido.Message("control_change", channel=channel0, control=cc, value=int(val) & 0x7F))
         time.sleep(0.0015)
+        fine = coarse_to_fine(cc)
+        if fine is not None and cc != 3:
+            # Keep the 14-bit pair deterministic: LSB = 0 after a 7-bit coarse write.
+            port.send(mido.Message("control_change", channel=channel0, control=fine, value=0))
+            time.sleep(0.0015)
 
 
 def _send_event(port, channel0: int, ev: dict) -> None:
@@ -83,6 +114,10 @@ def _send_event(port, channel0: int, ev: dict) -> None:
         port.send(mido.Message("pitchwheel", channel=channel0, pitch=int(ev["pitch"])))
     elif etype == "aftertouch":
         port.send(mido.Message("aftertouch", channel=channel0, value=int(ev["value"]) & 0x7F))
+    elif etype == "program_change":
+        port.send(mido.Message("program_change", channel=channel0, program=int(ev["program"]) & 0x7F))
+    else:
+        raise ValueError(f"Tipo de evento MIDI no soportado: {etype}")
 
 
 def analyze_audio(audio: np.ndarray) -> dict:
@@ -106,10 +141,18 @@ def record_take(
 ) -> dict:
     midi_port.send(mido.Message("control_change", channel=channel0, control=CC["all_notes_off"], value=0))
     midi_port.send(mido.Message("pitchwheel", channel=channel0, pitch=0))
-    _send_cc_dict(midi_port, channel0, clean_init_ccs())
+    init_ccs = dict(clean_init_ccs())
+    if recipe.get("volume") is not None:
+        init_ccs[CC["volume"]] = int(recipe["volume"])
+    _send_cc_dict(midi_port, channel0, init_ccs)
     if recipe.get("ccs"):
         _send_cc_dict(midi_port, channel0, recipe["ccs"])
-    time.sleep(settle_s)
+    for cc_num, u16 in (recipe.get("ccs_u16") or {}).items():
+        send_param_u16(midi_port, channel0, int(cc_num), int(u16))
+    for ev in recipe.get("pre_events", []):
+        _send_event(midi_port, channel0, ev)
+        time.sleep(0.02)
+    time.sleep(max(settle_s, float(recipe.get("settle_override_s", 0.0))))
 
     total_frames = int(round(recipe["duration_s"] * sr))
     capture_channels = channel_offset + channels

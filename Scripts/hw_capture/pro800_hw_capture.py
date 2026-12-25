@@ -18,7 +18,8 @@ sys.path.insert(0, str(Path(__file__).resolve().parent))
 from pro800_hw_io import list_all_devices, record_take, resolve_audio_in, resolve_midi_out, run_probe
 from pro800_hw_recipes import build_recipes, clean_init_ccs
 
-SUITES = ("all", "quick", "baseline", "osc", "filter", "env", "lfo", "polymod", "perf", "musical")
+SUITES = ("all", "quick", "baseline", "osc", "filter", "env", "lfo", "polymod", "perf", "musical",
+          "probe", "lut_full", "sysex")
 
 
 def save_manifest(path: Path, manifest: dict) -> None:
@@ -111,9 +112,14 @@ def main(argv=None) -> int:
                 sr=args.sr, channels=args.channels, channel_offset=args.channel_offset,
                 settle_s=args.settle_ms / 1000.0,
             )
-            res["ccs"] = rec["ccs"]
+            res["ccs"] = rec.get("ccs", {})
+            res["ccs_u16"] = rec.get("ccs_u16", {})
+            if rec.get("volume") is not None:
+                res["volume_cc7"] = rec["volume"]
+            if rec.get("pre_events"):
+                res["pre_events"] = rec["pre_events"]
             res["events"] = rec["events"]
-            res["notes"] = rec["notes"]
+            res["notes"] = rec.get("notes", "")
             manifest["takes"] = [t for t in manifest["takes"] if t["id"] != rec["id"]] + [res]
             save_manifest(manifest_path, manifest)
             flag = " [CLIP!]" if res["clipped"] else ""

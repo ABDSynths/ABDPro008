@@ -1,0 +1,484 @@
+#!/usr/bin/env python3
+"""Fase 2.3 — Paridad offline hardware vs ABDPro008.vst3 (tomas aisladas + corpus SysEx).
+
+Usa ABDAudioLab_Cli.exe compare --ref <hw.wav> --cand-vst3 <vst3> --align --normalize-gain
+--midi-note N --param idx=norm ... y agrega los resultados en VST_PARITY_REPORT.md + CSV.
+"""
+
+from __future__ import annotations
+
+import csv
+import datetime as dt
+import json
+import math
+import pathlib
+import re
+import subprocess
+import sys
+
+import numpy as np
+import soundfile as sf
+
+ROOT = pathlib.Path(__file__).resolve().parents[2]
+CLI = pathlib.Path(r"D:/desarrollos/ABDSynths/ABDAudioLab/build/ABDAudioLab_Cli_artefacts/Release/ABDAudioLab_Cli.exe")
+VST3 = ROOT / "build-dry" / "Release" / "ABDPro008.vst3"
+
+# Mapa kSpecs(posicion) -> indice real de parametro VST (vst3 inspect, build #816)
+POS_TO_VST = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 54, 55, 56, 57, 58, 59, 60, 68, 69, 70, 71, 72, 17, 18, 61, 62, 51, 52, 73, 74, 75, 76, 63, 53, 64, 65, 66, 30, 77, 78, 79, 80, 81, 31, 67, 82]
+
+
+def _v(pos: int) -> int:
+    return POS_TO_VST[pos]
+
+
+# El wrapper VST3 expone los stepped con stepCount=N+1 y redondea norm*N (verificado
+# con Freq Mode y Osc A Saw): para fijar un estado se codifica (estado-lo+0.25)/N.
+STEP_RANGES = {
+    25: (0, 2), 44: (0, 5), 46: (0, 127), 56: (0, 6), 59: (0, 2), 60: (0, 2),
+    61: (0, 3), 64: (0, 10), 66: (0, 9), 69: (0, 3), 70: (0, 2), 73: (0, 3),
+    74: (0, 5), 77: (0, 2),
+}
+
+
+def st(pos: int, state: int) -> float:
+    lo, hi = STEP_RANGES[pos]
+    state = max(lo, min(hi, int(state)))
+    return (state - lo + 0.25) / (hi - lo + 1)
+
+
+# CC -> (posicion kSpecs, tipo)
+CC_TO_PARAM = {
+    1: (53, "cont"), 3: (54, "cont"), 7: (55, "cont"),
+    8: (0, "cont"), 9: (1, "cont"), 10: (2, "cont"), 11: (3, "cont"), 12: (4, "cont"), 13: (5, "cont"),
+    14: (6, "cont"), 36: (7, "cont"), 37: (8, "cont"),
+    48: (9, "bool"), 49: (10, "bool"), 50: (11, "bool"), 51: (12, "bool"), 52: (13, "bool"), 53: (14, "bool"),
+    54: (15, "bool"), 65: (16, "bool"),
+    15: (17, "cont"), 16: (18, "cont"), 17: (19, "cont"), 18: (20, "cont"), 19: (21, "cont"), 20: (22, "cont"), 21: (23, "cont"),
+    40: (24, "cont"), 60: (25, "keytrack"), 61: (26, "bool"), 62: (27, "bool"),
+    22: (28, "cont"), 23: (29, "cont"), 24: (30, "cont"), 25: (31, "cont"), 63: (32, "bool"), 72: (33, "bool"),
+    26: (34, "cont"), 27: (35, "cont"), 33: (36, "cont"), 55: (37, "bool"), 56: (38, "bool"),
+    28: (39, "cont"), 29: (40, "cont"), 34: (41, "cont"), 35: (42, "cont"), 41: (43, "cont"),
+    57: (44, "lfo_shape"), 58: (45, "bool"), 59: (46, "lfo_dest"),
+    30: (47, "cont"), 79: (48, "bool"), 31: (49, "cont"), 32: (50, "cont"), 39: (51, "cont"), 42: (52, "cont"),
+    67: (61, "mw_amount"), 68: (59, "freq_mode"), 69: (60, "freq_mode"), 70: (62, "bool"),
+    73: (56, "arp_mode"), 77: (57, "bool"), 78: (74, "keytrack_ref"),
+    74: (46, "lfo_dest_freq"), 75: (46, "lfo_dest_filter"), 76: (46, "lfo_dest_pw"),
+}
+
+
+def set_cc(params: dict[int, float], cc: int, val: int) -> None:
+    if cc not in CC_TO_PARAM:
+        return
+    pos, kind = CC_TO_PARAM[cc]
+    idx = _v(pos)
+    v = val / 127.0
+    if kind == "cont":
+        params[idx] = v
+    elif kind == "bool":
+        params[idx] = 1.0 if val >= 64 else 0.0
+    elif kind == "keytrack":
+        params[idx] = st(25, min(2, val // 43))
+    elif kind == "lfo_shape":
+        params[idx] = st(44, min(5, val // 22))
+    elif kind == "lfo_dest":
+        # fw 1.4.6: CC59 (AB/A/B/VCA) no enruta LFO audible; solo switches 74/75/76 (fixups8).
+        pass
+    elif kind in ("lfo_dest_freq", "lfo_dest_filter", "lfo_dest_pw"):
+        bit = {"lfo_dest_freq": 1, "lfo_dest_filter": 2, "lfo_dest_pw": 4}[kind]
+        lo, hi = STEP_RANGES[46]
+        cur = int(round(params.get(idx, st(46, lo)) * (hi - lo + 1) - 0.25 - lo))
+        cur = (cur & ~bit) | (bit if val >= 64 else 0)
+        params[idx] = st(46, cur)
+        mask = cur & 24
+        params[_v(70)] = st(70, 1 if mask == 8 else (2 if mask == 16 else 0))
+    elif kind == "freq_mode":
+        params[idx] = st(pos, 0 if (val < 16 or val >= 80) else (1 if val < 48 else 2))
+    elif kind == "mw_amount":
+        params[idx] = st(61, min(3, val // 32))
+    elif kind == "arp_mode":
+        params[idx] = st(56, min(6, val // 18))
+    elif kind == "keytrack_ref":
+        params[idx] = st(74, min(5, round(val / 32.0)))
+
+
+_VST_DEFAULTS: dict[int, float] | None = None
+
+
+def vst_default_params() -> dict[int, float]:
+    """Valores normalizados por defecto de los 83 parametros del VST (vst3 inspect)."""
+    global _VST_DEFAULTS
+    if _VST_DEFAULTS is None:
+        r = subprocess.run([str(CLI), "vst3", "inspect", "--plugin", str(VST3)], capture_output=True, text=True)
+        t = r.stdout
+        j = json.loads(t[t.index("{"):])
+        _VST_DEFAULTS = {int(pr["index"]): float(pr["normalizedValue"]) for pr in j["hw"]["parameters"][:83]}
+        for pos, (lo, hi) in STEP_RANGES.items():
+            idx = _v(pos)
+            state = max(lo, min(hi, lo + int(round(_VST_DEFAULTS[idx] * (hi - lo)))))
+            _VST_DEFAULTS[idx] = st(pos, state)
+    return dict(_VST_DEFAULTS)
+
+
+def hw_init_params() -> dict[int, float]:
+    """Estado del patch INIT de hardware (INIT_PATCH_CCS) sobre los defaults del VST."""
+    import pro800_hw_recipes as R
+    p = vst_default_params()
+    for cc, val in R.clean_init_ccs().items():
+        set_cc(p, int(cc), int(val) & 0x7F)
+    # La referencia de keytrack no la envia el INIT de hardware: en HW el mando esta en C3 aprox.
+    p[_v(74)] = st(74, 3)
+    return p
+
+
+# Switches fisicos LFO->Freq/Filter/PW (CC74/75/76). En la sesion de campana el INIT no los envia y
+# persisten entre tomas; el switch Filter estaba ON desde el arranque (tomas 637-672: modular solo
+# filtro, sin pitch) y Freq/PW se activan en 673/691 (audio HW + fixups8).
+CAMPAIGN_LFO_SWITCH_INIT = {"freq": 0, "filter": 1, "pw": 0}
+LFO_SWITCH_CC = {74: "freq", 75: "filter", 76: "pw"}
+
+# Recapturas corregidas que sustituyen a la toma de campana del mismo id.
+# lut_mod_delay_*: la campana envio CC28=32768 en CC de 7 bits (HW &0x7F=0 -> LFO fast u=0 =
+# 0.145 Hz) con los tres switches Freq|Filter|PW ON persistentes; el LFO libre tiene fase
+# arbitraria al note-on y no es un objetivo de paridad determinista (la reconstruccion
+# CC28&0x7F=0 + switches 1|2|4 ya se aplica a las demas tomas de campana). Fixups5 recapturo
+# los mismos ids con CC 14-bit reales y la ruta correcta del Mod Delay (vibrato VIB LFO2).
+CORRECTED_TAKE_DIRS = (("pro800_fixups5_20261224", ("lut_mod_delay_",)),)
+
+
+def campaign_lfo_switch_states(man: dict) -> dict[str, dict[str, int]]:
+    state = dict(CAMPAIGN_LFO_SWITCH_INIT)
+    out: dict[str, dict[str, int]] = {}
+    for t in man.get("takes", []):
+        for cc, val in (t.get("ccs") or {}).items():
+            k = LFO_SWITCH_CC.get(int(cc))
+            if k is not None:
+                state[k] = 1 if (int(val) & 0x7F) >= 64 else 0
+        out[t["id"]] = dict(state)
+    return out
+
+
+def _apply_lfo_switch_bits(p: dict[int, float], sw: dict[str, int]) -> None:
+    bits = (1 if sw.get("freq") else 0) | (2 if sw.get("filter") else 0) | (4 if sw.get("pw") else 0)
+    idx = _v(46)
+    p[idx] = st(46, bits)
+    p[_v(70)] = st(70, 0)  # A+B: el adaptador del VST fija los bits 8|16 en lfoDest
+
+
+def take_to_params(rec: dict) -> dict[int, float]:
+    p = hw_init_params()
+    if rec.get("_lfo_sw"):
+        _apply_lfo_switch_bits(p, rec["_lfo_sw"])
+    for cc, val in (rec.get("ccs") or {}).items():
+        set_cc(p, int(cc), int(val) & 0x7F)  # el HW envia ccs de 7 bits (mascara &0x7F)
+    for cc, u16 in (rec.get("ccs_u16") or {}).items():
+        cc = int(cc)
+        if cc in CC_TO_PARAM and CC_TO_PARAM[cc][1] == "cont":
+            p[_v(CC_TO_PARAM[cc][0])] = min(65535, int(u16)) / 65535.0
+    return p
+
+
+# ---- SysEx preset decode (PRO-800_SysEx_Reference.md §4/§5) ----
+def unpack7to8(packed: bytes) -> list[int]:
+    out = []
+    src = 0
+    while src < len(packed):
+        coll = packed[src]
+        src += 1
+        for i in range(7):
+            if src >= len(packed):
+                break
+            out.append((packed[src] & 0x7F) | (((coll >> i) & 1) << 7))
+            src += 1
+    return out
+
+
+def read_syx_slots(path: pathlib.Path) -> dict[int, list[int]]:
+    data = path.read_bytes()
+    slots: dict[int, list[int]] = {}
+    i = 0
+    while True:
+        s = data.find(b"\xF0", i)
+        if s < 0:
+            break
+        e = data.find(b"\xF7", s)
+        if e < 0:
+            break
+        msg = data[s:e + 1]
+        i = e + 1
+        if len(msg) > 11 and msg[8] == 0x78:
+            slot = msg[9] | (msg[10] << 7)
+            d = unpack7to8(msg[11:-1])
+            if len(d) >= 173:
+                slots[slot] = d[:173]
+    return slots
+
+
+def syx_patch_name(d: list[int]) -> str:
+    """Nombre del parche: campo fijo d[150:166] (PRO-800_SysEx_Reference.md §5.6); corta en NUL o no imprimible."""
+    out = []
+    for b in d[150:166]:
+        if b == 0 or not (32 <= b <= 126):
+            break
+        out.append(chr(b))
+    return "".join(out).strip()
+
+
+VST_TO_POS = {v: i for i, v in enumerate(POS_TO_VST)}
+HW_INIT_POS = {VST_TO_POS[k]: val for k, val in hw_init_params().items()}
+
+
+def sysex_to_params(d: list[int]) -> dict[int, float]:
+    p = dict(HW_INIT_POS)  # espacio de posiciones kSpecs; se remapea al final
+    cont = {0: (5, 6), 1: (7, 8), 2: (9, 10), 3: (11, 12), 4: (13, 14), 5: (15, 16), 6: (17, 18),
+            7: (82, 83), 8: (142, 143), 17: (19, 20), 18: (21, 22), 19: (23, 24), 20: (25, 26),
+            21: (27, 28), 22: (29, 30), 23: (31, 32), 28: (33, 34), 29: (35, 36), 30: (37, 38),
+            31: (39, 40), 34: (41, 42), 35: (43, 44), 36: (76, 77), 39: (45, 46), 40: (47, 48),
+            41: (78, 79), 42: (80, 81), 47: (49, 50), 49: (51, 52), 50: (53, 54),
+            24: (146, 147), 43: (166, 167), 51: (144, 145), 52: (171, 172)}
+    for idx, (lo, hi) in cont.items():
+        v = d[lo] | (d[hi] << 8)
+        p[idx] = min(65535, v) / 65535.0
+    # stepped
+    p[9] = float(d[55] & 1); p[10] = float(d[56] & 1); p[11] = float(d[57] & 1)
+    p[12] = float(d[58] & 1); p[13] = float(d[59] & 1); p[14] = float(d[60] & 1)
+    p[15] = float(d[61] & 1); p[37] = float(d[62] & 1); p[38] = float(d[63] & 1)
+    p[44] = st(44, min(5, d[64]))
+    p[45] = float(d[65] & 1)
+    p[46] = st(46, min(127, d[66]))
+    p[25] = st(25, min(2, d[67]))
+    p[26] = float(d[68] & 1)
+    p[27] = float(d[69] & 1)
+    p[32] = float(d[70] & 1)
+    p[16] = float(d[71] & 1)
+    p[69] = st(69, min(3, d[72]))
+    p[61] = st(61, min(3, d[73]))
+    p[62] = 1.0 if (d[84] & 1) else 0.0  # Mod Wheel Target: 0=LFO, 1=Vibrato
+    p[53] = 0.0  # Mod Wheel no viaja en el dump SysEx (d[73..74] son MW Amount y OscA mode)
+    p[59] = st(59, min(2, d[74]))
+    p[60] = st(60, min(2, d[75]))
+    lfo_mask = d[66] & 24
+    p[70] = st(70, 1 if lfo_mask == 8 else (2 if lfo_mask == 16 else 0))
+    p[57] = float(d[168] & 1)
+    p[33] = float(d[148] & 1)  # ampEnvSpeed: 0=Fast, 1=Slow (verificado en HW)
+    p[56] = st(56, min(6, d[149]))
+    p[74] = st(74, min(5, d[169]))
+    p[48] = float(d[170] & 1)
+    return {POS_TO_VST[pos]: val for pos, val in p.items()}
+
+
+def score_from_compare(hw: dict) -> dict:
+    spectral = hw.get("spectral", {})
+    time = hw.get("time", {})
+    bands = spectral.get("bands5Db", {})
+    band_mean = float(np.mean([abs(v) for v in bands.values()])) if bands else 50.0
+    spec_score = max(0.0, 100.0 - 10.0 * band_mean)
+    env_corr = float(hw.get("alignment", {}).get("correlationPeak", 0.0))
+    env_score = max(0.0, min(100.0, env_corr * 100.0))
+    rms_d = abs(float(time.get("rmsDeltaDb", 30.0)))
+    peak_d = abs(float(time.get("peakDeltaDb", 30.0)))
+    level_score = max(0.0, 100.0 - 20.0 * (rms_d + peak_d) / 2.0)
+    esr = float(hw.get("esrDb", 30.0))
+    esr_score = max(0.0, 100.0 - 10.0 * esr)
+    # centroid en octavas (aprox: usa delta Hz relativo a banda media 1 kHz si no hay centroide ref)
+    cd = spectral.get("spectralCentroidDeltaHz")
+    cent_oct = abs(math.log2((1000.0 + float(cd)) / 1000.0)) if cd is not None and (1000.0 + float(cd)) > 0 else None
+    comp = 0.40 * spec_score + 0.20 * env_score + 0.20 * level_score + 0.20 * esr_score
+    return {"bands_mean_abs_db": round(band_mean, 2), "spec_score": round(spec_score, 1),
+            "wave_corr": round(env_corr, 4), "env_score": round(env_score, 1),
+            "rms_delta_db": round(float(time.get("rmsDeltaDb", 0.0)), 2),
+            "peak_delta_db": round(float(time.get("peakDeltaDb", 0.0)), 2),
+            "level_score": round(level_score, 1), "esr_db": round(esr, 2), "esr_score": round(esr_score, 1),
+            "centroid_delta_hz": cd, "centroid_oct_est": round(cent_oct, 3) if cent_oct is not None else None,
+            "spectral_correlation": round(float(spectral.get("spectralCorrelation", 0.0)), 4),
+            "composite": round(comp, 1)}
+
+
+def run_compare(ref_wav: pathlib.Path, note: int, params: dict[int, float], velocity: int = 100) -> dict:
+    cmd = [str(CLI), "compare", "--ref", str(ref_wav), "--cand-vst3", str(VST3),
+           "--align", "--normalize-gain", "--format", "json", "--midi-note", str(note),
+           "--velocity", str(int(velocity)), "--fail-on", "none"]
+    for idx in sorted(params):
+        cmd += ["--param", f"{idx}={params[idx]:.6f}"]
+    r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
+    txt = r.stdout
+    j = txt.find("{")
+    if j < 0:
+        return {"error": (r.stderr or txt)[:400]}
+    try:
+        return json.loads(txt[j:])
+    except Exception as exc:  # noqa: BLE001
+        return {"error": f"json parse: {exc}"}
+
+
+def slice_wav(src: pathlib.Path, dst: pathlib.Path, t0: float, t1: float) -> None:
+    a, sr = sf.read(str(src), dtype="float32")
+    dst.parent.mkdir(parents=True, exist_ok=True)
+    sf.write(str(dst), a[int(t0 * sr): int(t1 * sr)], sr, subtype="FLOAT")
+
+
+def main() -> int:
+    campaign = pathlib.Path(sys.argv[1]) if len(sys.argv) > 1 else ROOT / "hw_captures" / "pro800_lut_campaign_20261223"
+    out_dir = pathlib.Path(sys.argv[2]) if len(sys.argv) > 2 else ROOT / "hw_captures" / "reports"
+    out_dir.mkdir(parents=True, exist_ok=True)
+    tmp = out_dir / "_tmp"
+    tmp.mkdir(exist_ok=True)
+    man = json.loads((campaign / "manifest.json").read_text(encoding="utf-8"))
+    lfo_sw = campaign_lfo_switch_states(man)
+    takes = {t["id"]: {**t, "_dir": campaign, "_lfo_sw": lfo_sw.get(t["id"])} for t in man["takes"]}
+    # Tomas corregidas (fixups5) para ids de campana con receta defectuosa.
+    for dname, prefixes in CORRECTED_TAKE_DIRS:
+        cdir = ROOT / "hw_captures" / dname
+        mp = cdir / "manifest.json"
+        if not mp.is_file():
+            continue
+        for t in json.loads(mp.read_text(encoding="utf-8")).get("takes", []):
+            tid = str(t.get("id", ""))
+            if tid.startswith(prefixes) and (cdir / t["wav"]).is_file():
+                takes[tid] = {**t, "_dir": cdir, "_lfo_sw": None}
+    # Corpus SysEx: puede estar en la misma carpeta o en hw_captures/pro800_sysex_corpus_20261223
+    for extra in (campaign, ROOT / "hw_captures" / "pro800_sysex_corpus_20261223"):
+        mp = extra / "manifest.json"
+        if not mp.is_file():
+            continue
+        for t in json.loads(mp.read_text(encoding="utf-8"))["takes"]:
+            if t["id"] not in takes and t["id"].startswith("sysex_preset_"):
+                takes[t["id"]] = {**t, "_dir": extra}
+
+    # 1) Tomas aisladas representativas (bloque -> ids con prefijo / exactos)
+    ISO_IDS = [
+        "base_init_saw_c3", "base_8voices_dispersion",
+        "lut_wave_saw_c4", "lut_wave_tri_c4", "lut_wave_rect_c4",
+        "lut_pw_a_32768", "lut_pw_b_32768",
+        "lut_oscb_fine_00000", "lut_oscb_fine_65535", "lut_osc_free_32768", "lut_osc_semi_32768",
+        "lut_mix_a_32768", "lut_mix_a_00000", "lut_mix_ab_hot", "lut_mix_noise_32768",
+        "lut_vcf_selfosc_16384", "lut_vcf_selfosc_32768", "lut_vcf_selfosc_49151",
+        "lut_vcf_noisecut_24576", "lut_vcf_resnoise_45055", "lut_vcf_ressaw_45055",
+        "lut_keytrack_full_c4", "lut_fenv_amt_65535", "lut_overdrive_a65535_r26214",
+        "lut_amp_att_lin_fast_32768", "lut_amp_att_lin_slow_32768", "lut_amp_dec_exp_fast_32768",
+        "lut_amp_rel_lin_fast_32768", "lut_amp_sus_30146",
+        "lut_flt_att_lin_fast_32768", "lut_flt_dec_exp_fast_32768",
+        "lut_lfo_rate_fast_32768", "lut_lfo_shape_sin", "lut_lfo_amt_freq_32768",
+        "lut_vib_speed_32768", "lut_mod_delay_26214",
+        "lut_pm_fenv_freqa_32768", "lut_pm_oscb_freqa_24576", "lut_pm_oscb_vcf_24576",
+        "lut_glide_time_32768", "lut_unison_detune_32768",
+        "lut_vel_vca_050", "lut_vel_vca_110", "lut_vel_vcf_050",
+    ]
+    rows = []
+    missing = []
+    for tid in ISO_IDS:
+        if tid not in takes:
+            missing.append(tid)
+            continue
+        rec = takes[tid]
+        a, sr = sf.read(str(rec["_dir"] / rec["wav"]))
+        if rec.get("clipped"):
+            rows.append({"preset_id": tid, "preset_name": tid, "block": "isolated", "error": "clipped"})
+            continue
+        note = next((e["note"] for e in rec.get("events", []) if e["type"] == "note_on"), 60)
+        vel = next((int(e.get("velocity", 100)) for e in rec.get("events", []) if e["type"] == "note_on"), 100)
+        params = take_to_params(rec)
+        res = run_compare(rec["_dir"] / rec["wav"], int(note), params, velocity=vel)
+        if "error" in res:
+            rows.append({"preset_id": tid, "preset_name": tid, "block": "isolated", "error": res["error"]})
+            continue
+        sc = score_from_compare(res["hw"])
+        rows.append({"preset_id": tid, "preset_name": tid, "block": "isolated", **sc})
+
+    # 2) Corpus SysEx (18 presets de fábrica): recorte nota sostenida C3 (1.0..3.0 s)
+    syx = ROOT / "DOCS" / "PRO-800_Presets_v1-4-4.syx"
+    if syx.is_dir():
+        cands = sorted(syx.glob("*.syx"))
+        syx = cands[0] if cands else syx
+    slots = read_syx_slots(syx) if syx.is_file() else {}
+    syx_names = {slot: (syx_patch_name(d) or f"slot {slot}") for slot, d in slots.items()}
+    for tid in sorted(t for t in takes if t.startswith("sysex_preset_")):
+        prog = int(tid.rsplit("_", 1)[1])
+        rec = takes[tid]
+        pname = syx_names.get(prog, f"slot {prog}")
+        if prog not in slots:
+            rows.append({"preset_id": tid, "preset_name": pname,
+                         "block": "sysex", "error": "slot ausente en .syx"})
+            continue
+        if rec.get("clipped"):
+            rows.append({"preset_id": tid, "preset_name": pname, "block": "sysex", "error": "clipped"})
+            continue
+        sl = tmp / f"{tid}_sustain.wav"
+        slice_wav(rec["_dir"] / rec["wav"], sl, 1.0, 3.0)
+        params = sysex_to_params(slots[prog])
+        res = run_compare(sl, 60, params)
+        if "error" in res:
+            rows.append({"preset_id": tid, "preset_name": pname,
+                         "block": "sysex", "error": res["error"]})
+            continue
+        sc = score_from_compare(res["hw"])
+        rows.append({"preset_id": tid, "preset_name": pname,
+                     "block": "sysex", **sc})
+
+    # 3) Escribir CSV + MD
+    ok_rows = [r for r in rows if "error" not in r]
+    fields = ["preset_id", "preset_name", "block", "spec_score", "env_score", "level_score", "esr_score",
+              "wave_corr", "spectral_correlation", "bands_mean_abs_db", "rms_delta_db", "peak_delta_db",
+              "esr_db", "centroid_delta_hz", "centroid_oct_est", "composite", "error"]
+    csv_path = out_dir / "VST_PARITY_REPORT.csv"
+    with csv_path.open("w", newline="", encoding="utf-8") as fh:
+        w = csv.DictWriter(fh, fieldnames=fields, extrasaction="ignore")
+        w.writeheader()
+        for r in rows:
+            w.writerow(r)
+
+    md = ["# VST_PARITY_REPORT — Hardware Pro-800 vs ABDPro008.vst3 (offline)", ""]
+    md.append(f"- Campaña HW: `{campaign}`")
+    md.append(f"- Generado: {dt.datetime.now().isoformat()}")
+    md.append(f"- VST3: `{VST3}`")
+    md.append("- Herramienta: `ABDAudioLab_Cli compare --ref <hw.wav> --cand-vst3 ... --align --normalize-gain --midi-note N --velocity V --param idx=norm`")
+    md.append("- La velocity real de cada receta (primer `note_on` del manifiesto) se propaga al render del VST con `--velocity`; el corpus SysEx usa velocity 100 (nota sostenida C3).")
+    md.append("- `lut_mod_delay_26214`: se compara la toma corregida de fixups5 (`pro800_fixups5_20261224`, CC 14-bit reales, Mod Delay sobre el vibrato VIB LFO2 a 33 Hz) en vez de la toma de campana, que envio CC28=32768 por CC de 7 bits (HW &0x7F=0 -> LFO fast 0.145 Hz) con los switches Freq|Filter|PW ON: el LFO libre tiene fase arbitraria al note-on. `vst_parity.py` sigue reconstruyendo CC28&0x7F=0 y los switches persistentes para las demas tomas de campana.")
+    md.append("- Score compuesto = 0.40·espectro(5 bandas) + 0.20·correlación envolvente + 0.20·nivel(RMS/peak) + 0.20·ESR.")
+    md.append("  (El CLI expone 5 bandas; el centroide se informa en Hz y en octavas estimadas.)")
+    md.append("")
+    if missing:
+        md.append(f"- Tomas aisladas no encontradas en la campaña: `{', '.join(missing)}`")
+        md.append("")
+    for block, title in (("isolated", "Tomas aisladas por bloque"), ("sysex", "Corpus SysEx (18 presets de fábrica, nombres resueltos del .syx, nota sostenida C3)")):
+        sub = [r for r in ok_rows if r["block"] == block]
+        errs = [r for r in rows if r["block"] == block and "error" in r]
+        md.append(f"## {title}")
+        md.append("")
+        md.append("| ID | Nombre | Spec | Env | Level | ESR | Wave corr | ESR dB | RMS Δ dB | Peak Δ dB | Centroid Δ Hz | Composite |")
+        md.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+        for r in sub:
+            md.append(f"| {r['preset_id']} | {r['preset_name']} | {r['spec_score']} | {r['env_score']} | {r['level_score']} | {r['esr_score']} | "
+                      f"{r['wave_corr']} | {r['esr_db']} | {r['rms_delta_db']} | {r['peak_delta_db']} | {r['centroid_delta_hz']} | {r['composite']} |")
+        if sub:
+            comps = [r["composite"] for r in sub]
+            md.append("")
+            md.append(f"- Media composite: **{np.mean(comps):.1f}** | mediana: {np.median(comps):.1f} | min: {min(comps):.1f} | max: {max(comps):.1f} (n={len(sub)})")
+        if errs:
+            md.append("")
+            md.append(f"- Con error ({len(errs)}): " + "; ".join(f"{e['preset_id']}: {e['error']}" for e in errs[:6]))
+        md.append("")
+    md.append("## Lectura de resultados")
+    md.append("")
+    md.append("- `wave_corr` baja (<0.9) indica desalineación de fase/forma de onda: normal en un emulador con oscilador libre (fase no sincronizada con el hardware).")
+    md.append("- `esr_db` y `spec_score` son las métricas discriminantes de timbre; `rms_delta_db`/`peak_delta_db` comparan niveles tras normalizar ganancia.")
+    md.append("- Los presets SysEx se comparan solo en la nota sostenida C3 (1.0–3.0 s) con el patch decodificado de `PRO-800_Presets_v1-4-4.syx` aplicado como parámetros del VST3; el nombre de cada preset se lee del campo de nombre del parche en el `.syx` (d[150:166], `PRO-800_SysEx_Reference.md` §5.6), buscado por el número de slot capturado (0–91).")
+    r50 = next((r for r in ok_rows if r["preset_id"] == "lut_vel_vca_050"), None)
+    if r50:
+        md.append(f"- **Velocidad→VCA a vel=50:** ahora se pasa `--velocity 50` (velocity real de la receta) al render del VST: "
+                  f"ESR {r50['esr_db']} dB, RMS Δ {r50['rms_delta_db']} dB, composite {r50['composite']} "
+                  "(antes con velocity por defecto 100 daba ESR 6.41 dB, RMS Δ 8.25 dB, composite 33.6: falso positivo de la curva de velocity del VST). "
+                  "El CLI acepta `--velocity` en `compare` aunque `--help compare` no lo liste (verificado: con 50 da RMS Δ 1.33 dB y ESR −0.6 dB; con 100, 8.25 dB y 6.41 dB). "
+                  "La ley C++ `aVelMod = 1 − ampVel·(1 − pow(vel, 1.15))` (`Source/Dsp/Pro008Voice.cpp`) ya reproduce la curva de velocity medida del hardware.")
+    md.append("")
+    (out_dir / "VST_PARITY_REPORT.md").write_text("\n".join(md), encoding="utf-8")
+    print(f"Parity: {len(ok_rows)} ok, {len(rows) - len(ok_rows)} con error -> {out_dir / 'VST_PARITY_REPORT.md'}")
+    for r in ok_rows:
+        print(f"  {r['preset_id']:<38} comp={r['composite']:5.1f} esr={r['esr_db']:5.2f} rmsD={r['rms_delta_db']:5.2f} bandsD={r['bands_mean_abs_db']:5.2f} corr={r['wave_corr']:.3f}")
+    for r in rows:
+        if "error" in r:
+            print("  ERR", r["preset_id"], r["error"][:200])
+    return 0
+
+
+if __name__ == "__main__":
+    raise SystemExit(main())
