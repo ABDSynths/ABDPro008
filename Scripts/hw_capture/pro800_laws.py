@@ -6,6 +6,9 @@ u is always normalized 0..1.
 """
 
 import math
+import pathlib
+import re
+import sys
 
 
 def _clamp(x, lo=0.0, hi=1.0):
@@ -181,12 +184,14 @@ def lfo_freq_cents(u):
     return 3049.2 * (_clamp(u) ** 1.1225)
 
 
-def lfo_filter_oct(u):
-    # LUT monótona PCHIP (fixups5 filter + campana shape_sin/rate_fast), sin el punto ruidoso
-    # (0.875, 4.25); mantiene 4.33/4.40 oct en u=0.75/0.756 (PCHIP en 0.875 ~ 4.82).
-    us = (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.756, 1.0)
-    octs = (0.0, 0.49, 1.10, 1.77, 2.48, 3.70, 4.33, 4.40, 4.96)
-    ms = (3.44, 4.347636, 5.10875, 5.515362, 7.180933, 6.647351, 7.999935, 4.873747, 0.0)
+# LUT monótona PCHIP (fixups5 filter + campana shape_sin/rate_fast), sin el punto ruidoso
+# (0.875, 4.25); mantiene 4.33/4.40 oct en u=0.75/0.756 (PCHIP en 0.875 ~ 4.82).
+_LFO_FILTER_U = (0.0, 0.125, 0.25, 0.375, 0.5, 0.625, 0.75, 0.756, 1.0)
+_LFO_FILTER_OCT = (0.0, 0.49, 1.10, 1.77, 2.48, 3.70, 4.33, 4.40, 4.96)
+_LFO_FILTER_M = (3.44, 4.347636, 5.10875, 5.515362, 7.180933, 6.647351, 7.999935, 4.873747, 0.0)
+
+
+def _pchip_lut(us, octs, ms, u):
     uc = _clamp(u)
     for i in range(len(us) - 1):
         if uc <= us[i + 1]:
@@ -197,6 +202,50 @@ def lfo_filter_oct(u):
             return ((2.0 * t3 - 3.0 * t2 + 1.0) * octs[i] + (t3 - 2.0 * t2 + t) * h * ms[i]
                     + (-2.0 * t3 + 3.0 * t2) * octs[i + 1] + (t3 - t2) * h * ms[i + 1])
     return octs[-1]
+
+
+def lfo_filter_oct(u):
+    return _pchip_lut(_LFO_FILTER_U, _LFO_FILTER_OCT, _LFO_FILTER_M, u)
+
+
+def _parse_cpp_float_array(src, name):
+    m = re.search(rf"static constexpr float {name}\[(\d+)\]\s*=\s*\{{([^}}]*)\}}", src)
+    if not m:
+        raise ValueError(f"no se encontro {name} en Pro008Curves.h")
+    vals = [float(x.strip().rstrip("fF")) for x in m.group(2).split(",") if x.strip()]
+    if len(vals) != int(m.group(1)):
+        raise ValueError(f"{name}: {len(vals)} valores, se esperaban {m.group(1)}")
+    return vals
+
+
+def check_lfo_filter_oct(cpp_path=None):
+    """Fija los valores clave del test C++ y detecta si Python y C++ se separan."""
+    errors = []
+    for u, expected in ((0.125, 0.49), (0.5, 2.48), (0.756, 4.40), (1.0, 4.96)):
+        got = lfo_filter_oct(u)
+        if abs(got - expected) > 1e-4:
+            errors.append(f"Python lfoFilterOct({u})={got:.6f} != {expected}")
+    path = pathlib.Path(cpp_path) if cpp_path else pathlib.Path(__file__).resolve().parents[2] / "Source" / "Dsp" / "Pro008Curves.h"
+    try:
+        src = path.read_text(encoding="utf-8")
+        cpp_u = _parse_cpp_float_array(src, "kU")
+        cpp_oct = _parse_cpp_float_array(src, "kOct")
+        cpp_m = _parse_cpp_float_array(src, "kM")
+    except Exception as exc:  # noqa: BLE001
+        return errors + [f"no se pudo leer la LUT C++ en {path}: {exc}"]
+    for label, py, cpp in (("kU", _LFO_FILTER_U, cpp_u), ("kOct", _LFO_FILTER_OCT, cpp_oct), ("kM", _LFO_FILTER_M, cpp_m)):
+        if len(py) != len(cpp) or any(abs(a - b) > 1e-6 for a, b in zip(py, cpp)):
+            errors.append(f"{label}: Python {tuple(py)} != C++ {tuple(cpp)}")
+    for u in [i / 2000.0 for i in range(2001)] + [0.756, 0.875]:
+        py = lfo_filter_oct(u)
+        cc = _pchip_lut(cpp_u, cpp_oct, cpp_m, u)
+        if abs(py - cc) > 1e-4:
+            errors.append(f"divergencia en u={u:.4f}: Python {py:.6f} vs C++ {cc:.6f}")
+            break
+    vals = [lfo_filter_oct(i / 1000.0) for i in range(1001)]
+    if any(b < a - 1e-5 for a, b in zip(vals, vals[1:])):
+        errors.append("lfoFilterOct no es monotona creciente")
+    return errors
 
 
 # LFO Amount -> PW depth (duty half-ptp): 9 measured knots (u=k/8, fixups5).
@@ -234,6 +283,14 @@ def pw_high_law(u, osc_b=False):
 
 
 if __name__ == "__main__":
+    if "--check" in sys.argv[1:]:
+        errs = check_lfo_filter_oct()
+        if errs:
+            for e in errs:
+                print("FAIL:", e)
+            raise SystemExit(1)
+        print("PASS lfoFilterOct: valores clave y paridad Python/C++ OK")
+        raise SystemExit(0)
     for name, fn in [("attack slow", lambda: [round(env_attack_sec(i / 14, True), 3) for i in range(15)]),
                      ("attack fast", lambda: [round(env_attack_sec(i / 14, False), 3) for i in range(15)]),
                      ("decay slow", lambda: [round(env_decay_sec(i / 14, True), 3) for i in range(15)]),

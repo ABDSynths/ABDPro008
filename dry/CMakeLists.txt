@@ -1,91 +1,63 @@
 cmake_minimum_required(VERSION 3.22)
-
-if(APPLE AND NOT DEFINED CMAKE_OSX_ARCHITECTURES)
-    set(CMAKE_OSX_ARCHITECTURES "x86_64;arm64" CACHE STRING "Build Universal Binary for macOS" FORCE)
-endif()
-
 project(ABDPro008 VERSION 0.1.0 LANGUAGES C CXX)
-
-set(CMAKE_CXX_STANDARD 20)
-set(CMAKE_CXX_STANDARD_REQUIRED ON)
-set(CMAKE_CXX_EXTENSIONS OFF)
 
 if(MSVC)
     set(CMAKE_MSVC_RUNTIME_LIBRARY "MultiThreaded$<$<CONFIG:Debug>:Debug>")
 endif()
 
-set(ABDSHARED_BUILD_HARDWAREDRIVERS OFF CACHE BOOL "" FORCE)
-set(ABDSHARED_BUILD_BANKMANAGER OFF CACHE BOOL "" FORCE)
-set(ABDSHARED_BUILD_PLUGINWRAPPER ON CACHE BOOL "" FORCE)
+if(DEFINED ENV{ABDSHARED_CODE_DIR} AND NOT DEFINED ABDSHARED_CODE_DIR)
+    set(ABDSHARED_CODE_DIR "$ENV{ABDSHARED_CODE_DIR}")
+endif()
+if(NOT DEFINED ABDSHARED_CODE_DIR)
+    set(ABDSHARED_CODE_DIR "${CMAKE_CURRENT_LIST_DIR}/../../ABDShared/Code")
+endif()
+set(ABDSHARED_CODE_DIR "${ABDSHARED_CODE_DIR}" CACHE PATH "Path to ABDShared Code directory")
 
-add_subdirectory("${CMAKE_CURRENT_LIST_DIR}/../../ABDShared/Code" "${CMAKE_BINARY_DIR}/ABDShared_build")
+include("${ABDSHARED_CODE_DIR}/PluginWrapper/PluginWrapper.cmake")
+abd_init_dry_project()
+add_subdirectory("${ABDSHARED_CODE_DIR}" "${CMAKE_BINARY_DIR}/ABDShared_build")
+include("${ABDSHARED_CODE_DIR}/PluginWrapper/SynthFactory.cmake")
 
 set(PRO008_ROOT "${CMAKE_CURRENT_LIST_DIR}/..")
 include("${PRO008_ROOT}/DspSources.cmake")
 
-add_library(abdpro008_engine STATIC ${ABDPRO008_ENGINE_SOURCES})
-target_include_directories(abdpro008_engine PUBLIC
-    "${PRO008_ROOT}/Source"
-    "${CMAKE_CURRENT_LIST_DIR}/../../ABDShared/Code"
-    "${CMAKE_CURRENT_LIST_DIR}/../../ABDShared/SDKs/choc"
-)
-if(MSVC)
-    target_compile_options(abdpro008_engine PRIVATE /W4 /wd4324 /permissive- /Zc:__cplusplus /Zc:inline)
-else()
-    target_compile_options(abdpro008_engine PRIVATE -Wall -Wextra -Wpedantic)
-endif()
-target_link_libraries(abdpro008_engine PUBLIC
-    ABDShared::DspCore
-    ABDShared::SynthCore
-    ABDShared::ScopeCoreHeaders
-    ABDShared::DiagnosticProbe
-    ABDShared::PluginWrapper
+abd_declare_synth_engine(
+    TARGET abdpro008_engine
+    ROOT_DIR "${PRO008_ROOT}"
+    SOURCES ${ABDPRO008_ENGINE_SOURCES}
+    LINK_LIBS ABDShared::DspCore ABDShared::SynthCore ABDShared::ScopeCoreHeaders ABDShared::DiagnosticProbe ABDShared::PluginWrapper
 )
 
-abd_add_synth_plugin(
+abd_declare_synth_plugin_from_manifest(
     TARGET ABDPro008
-    OUTPUT_NAME "ABDPro008"
+    ROOT_DIR "${PRO008_ROOT}"
     ENGINE_LIB abdpro008_engine
-    WEBUI_DIST_DIR "${PRO008_ROOT}/WebUI/dist"
-    WEBUI_SOURCE_DIR "${PRO008_ROOT}/WebUI"
-    BUNDLE_IDENTIFIER "com.abdsynths.abdpro008"
-    BUNDLE_VERSION "0.1.0"
-    VST3_TUID "4142445350524F300000000000000003"
-    AU_MANUFACTURER_NAME "ABD Synths"
-    AU_MANUFACTURER_CODE "ABDS"
-    AU_SUBTYPE_CODE "PR08"
+    VERSION "0.1.0"
 )
-
-if(WIN32 AND TARGET ABDPro008_Standalone AND EXISTS "${PRO008_ROOT}/Assets/icons/abdpro008.rc")
-    target_sources(ABDPro008_Standalone PRIVATE "${PRO008_ROOT}/Assets/icons/abdpro008.rc")
-endif()
-
-add_executable(ABDPro008_DrySmoke
-    "${PRO008_ROOT}/Tests/Pro008DrySmoke.cpp"
-)
-target_link_libraries(ABDPro008_DrySmoke PRIVATE abdpro008_engine)
-if(MSVC)
-    target_compile_options(ABDPro008_DrySmoke PRIVATE /W4 /wd4324 /permissive- /Zc:__cplusplus /Zc:inline)
-endif()
 
 enable_testing()
-add_test(NAME ABDPro008_DrySmoke COMMAND ABDPro008_DrySmoke)
-
-add_executable(ABDPro008_SysExTest
-    "${PRO008_ROOT}/Tests/Pro008SysExTest.cpp"
+abd_add_synth_headless_test(
+    NAME ABDPro008_DrySmoke
+    ROOT_DIR "${PRO008_ROOT}"
+    SOURCES "${PRO008_ROOT}/Tests/Pro008DrySmoke.cpp"
+    LINK_LIBS abdpro008_engine
 )
-target_link_libraries(ABDPro008_SysExTest PRIVATE abdpro008_engine)
-target_compile_definitions(ABDPro008_SysExTest PRIVATE PRO008_DOCS_DIR="${PRO008_ROOT}/DOCS")
-if(MSVC)
-    target_compile_options(ABDPro008_SysExTest PRIVATE /W4 /wd4324 /permissive- /Zc:__cplusplus /Zc:inline)
-endif()
-add_test(NAME ABDPro008_SysExTest COMMAND ABDPro008_SysExTest)
-
-add_executable(ABDPro008_LfoRoutingTest
-    "${PRO008_ROOT}/Tests/Pro008LfoRoutingTest.cpp"
+abd_add_synth_headless_test(
+    NAME ABDPro008_SysExTest
+    ROOT_DIR "${PRO008_ROOT}"
+    SOURCES "${PRO008_ROOT}/Tests/Pro008SysExTest.cpp"
+    COMPILE_DEFS PRO008_DOCS_DIR="${PRO008_ROOT}/DOCS"
+    LINK_LIBS abdpro008_engine
 )
-target_link_libraries(ABDPro008_LfoRoutingTest PRIVATE abdpro008_engine)
-if(MSVC)
-    target_compile_options(ABDPro008_LfoRoutingTest PRIVATE /W4 /wd4324 /permissive- /Zc:__cplusplus /Zc:inline)
-endif()
-add_test(NAME ABDPro008_LfoRoutingTest COMMAND ABDPro008_LfoRoutingTest)
+abd_add_synth_headless_test(
+    NAME ABDPro008_LfoRoutingTest
+    ROOT_DIR "${PRO008_ROOT}"
+    SOURCES "${PRO008_ROOT}/Tests/Pro008LfoRoutingTest.cpp"
+    LINK_LIBS abdpro008_engine
+)
+abd_add_synth_tier1_gate(
+    TARGET ABDPro008_Tier1Gate
+    PLUGIN_TARGET ABDPro008
+    ENGINE_LIB abdpro008_engine
+    GOLDEN_FILE "${PRO008_ROOT}/Tests/fixtures/golden_audio.json"
+)
