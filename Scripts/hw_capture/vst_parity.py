@@ -303,6 +303,23 @@ def sysex_to_params(d: list[int]) -> dict[int, float]:
     return {POS_TO_VST[pos]: val for pos, val in p.items()}
 
 
+def sub_gate_active(sub_rel: float | None) -> bool:
+    return sub_rel is not None and sub_rel <= SUB_GATE_FLOOR_DB
+
+
+def tail_gate_active(hw_rel: float | None, vst_rel: float | None) -> bool:
+    return (hw_rel is not None and vst_rel is not None
+            and hw_rel <= TAIL_GATE_FLOOR_DB and vst_rel <= TAIL_GATE_FLOOR_DB)
+
+
+def apply_tail_gate(sc: dict, hw_rel: float | None, vst_rel: float | None) -> bool:
+    gated = tail_gate_active(hw_rel, vst_rel)
+    if gated:
+        sc["composite_ungated"] = sc["composite"]
+        sc["composite"] = 100.0
+    return gated
+
+
 def score_from_compare(hw: dict, sub_gated: bool = False) -> dict:
     spectral = hw.get("spectral", {})
     time = hw.get("time", {})
@@ -628,7 +645,7 @@ def main() -> int:
             rows.append({"preset_id": tid, "preset_name": tid, "block": "isolated", "error": res["error"]})
             continue
         sub_rel = sub_above_floor(a, sr, floor_profile, rec["_dir"] / rec["wav"])
-        sub_gated = sub_rel is not None and sub_rel <= SUB_GATE_FLOOR_DB
+        sub_gated = sub_gate_active(sub_rel)
         sc = score_from_compare(res["hw"], sub_gated=sub_gated)
         sc["sub_hw_above_floor_db"] = round(sub_rel, 2) if sub_rel is not None else None
         extra = {}
@@ -698,24 +715,19 @@ def main() -> int:
                 continue
             hseg = hw[int(round(h0 * sr)): int(round(h1 * sr))]
             sub_rel = sub_above_floor(hseg, sr, floor_profile, hw_seg)
-            sub_gated = sub_rel is not None and sub_rel <= SUB_GATE_FLOOR_DB
+            sub_gated = sub_gate_active(sub_rel)
             tail_hw_rel = tail_vst_rel = None
-            tail_gated = False
             if phase == "tail" and floor_rms_db is not None:
                 h0i, h1i = int(round(h0 * sr)), int(round(h1 * sr))
                 r0i, r1i = int(round(r0 * vsr)), int(round(r1 * vsr))
                 tail_hw_rel = round(rms_dbfs(hw[h0i:h1i]) - floor_rms_db, 2)
                 tail_vst_rel = round(rms_dbfs(va[r0i:r1i]) - floor_rms_db, 2)
-                tail_gated = (tail_hw_rel <= TAIL_GATE_FLOOR_DB and tail_vst_rel <= TAIL_GATE_FLOOR_DB)
             sc = score_from_compare(res["hw"], sub_gated=sub_gated)
             sc["sub_hw_above_floor_db"] = round(sub_rel, 2) if sub_rel is not None else None
             if phase == "tail":
                 sc["tail_hw_above_floor_db"] = tail_hw_rel
                 sc["tail_vst_above_floor_db"] = tail_vst_rel
-                sc["tail_gated"] = bool(tail_gated)
-                if tail_gated:
-                    sc["composite_ungated"] = sc["composite"]
-                    sc["composite"] = 100.0
+                sc["tail_gated"] = apply_tail_gate(sc, tail_hw_rel, tail_vst_rel)
             extra = {}
             if lfo_vcf:
                 vseg = va[int(round(r0 * vsr)): int(round(r1 * vsr))]
