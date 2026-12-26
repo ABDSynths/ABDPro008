@@ -38,6 +38,10 @@ FRAME_CENT_ACTIVE_REL = 0.01  # -40 dB respecto al frame de mayor RMS
 # Compuerta de la banda sub: si el sub del HW esta a <= 10 dB del piso de silencio medido,
 # su diferencia no penaliza el score (se conserva como diagnostico).
 SUB_GATE_FLOOR_DB = 10.0
+# Compuerta de cola casi silenciosa (sysex_tail): si HW y VST estan ambos a <= 10 dB
+# del piso de silencio medido, el composite de la cola se neutraliza a 100 y las
+# metricas originales quedan como diagnostico.
+TAIL_GATE_FLOOR_DB = 10.0
 
 # Mapa kSpecs(posicion) -> indice real de parametro VST (vst3 inspect, build #816)
 POS_TO_VST = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 54, 55, 56, 57, 58, 59, 60, 68, 69, 70, 71, 72, 17, 18, 61, 62, 51, 52, 73, 74, 75, 76, 63, 53, 64, 65, 66, 30, 77, 78, 79, 80, 81, 31, 67, 82]
@@ -127,7 +131,8 @@ def vst_default_params() -> dict[int, float]:
         r = subprocess.run([str(CLI), "vst3", "inspect", "--plugin", str(VST3)], capture_output=True, text=True)
         t = r.stdout
         j = json.loads(t[t.index("{"):])
-        _VST_DEFAULTS = {int(pr["index"]): float(pr["normalizedValue"]) for pr in j["hw"]["parameters"][:83]}
+        _VST_DEFAULTS = {int(pr["index"]): float(pr.get("normalizedValue", pr["defaultNormalizedValue"]))
+                         for pr in j["hw"]["parameters"][:83]}
         for pos, (lo, hi) in STEP_RANGES.items():
             idx = _v(pos)
             state = max(lo, min(hi, lo + int(round(_VST_DEFAULTS[idx] * (hi - lo)))))
@@ -410,6 +415,16 @@ def slice_wav_file(a: np.ndarray, sr: int, t0: float, t1: float, dst: pathlib.Pa
     sf.write(str(dst), a[int(round(t0 * sr)): int(round(t1 * sr))], sr, subtype="FLOAT")
 
 
+def rms_dbfs(a: np.ndarray) -> float:
+    """RMS en dBFS (mono por media de canales) para comparar contra el piso medido."""
+    x = np.asarray(a, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    if x.size == 0:
+        return -120.0
+    return float(20.0 * np.log10(max(float(np.sqrt(np.mean(x * x))), 1e-12)))
+
+
 def run_compare_wavs(ref_wav: pathlib.Path, cand_wav: pathlib.Path) -> dict:
     cmd = [str(CLI), "compare", "--ref", str(ref_wav), "--cand", str(cand_wav),
            "--align", "--normalize-gain", "--format", "json", "--fail-on", "none"]
@@ -488,6 +503,7 @@ def main() -> int:
     man = json.loads((campaign / "manifest.json").read_text(encoding="utf-8"))
     floor_take = next((t for t in man.get("takes", []) if t.get("id") == "base_silence_floor"), None)
     floor_wav = (campaign / floor_take["wav"]) if floor_take else None
+    floor_rms_db = rms_dbfs(sf.read(str(floor_wav), dtype="float32")[0]) if floor_wav and floor_wav.is_file() else None
     lfo_sw = campaign_lfo_switch_states(man)
     takes = {t["id"]: {**t, "_dir": campaign, "_lfo_sw": lfo_sw.get(t["id"])} for t in man["takes"]}
     # Tomas corregidas (fixups5) para ids de campana con receta defectuosa.
@@ -619,8 +635,23 @@ def main() -> int:
                 continue
             sub_rel = sub_above_floor(hw_seg, floor_wav)
             sub_gated = sub_rel is not None and sub_rel <= SUB_GATE_FLOOR_DB
+            tail_hw_rel = tail_vst_rel = None
+            tail_gated = False
+            if phase == "tail" and floor_rms_db is not None:
+                h0i, h1i = int(round(h0 * sr)), int(round(h1 * sr))
+                r0i, r1i = int(round(r0 * vsr)), int(round(r1 * vsr))
+                tail_hw_rel = round(rms_dbfs(hw[h0i:h1i]) - floor_rms_db, 2)
+                tail_vst_rel = round(rms_dbfs(va[r0i:r1i]) - floor_rms_db, 2)
+                tail_gated = (tail_hw_rel <= TAIL_GATE_FLOOR_DB and tail_vst_rel <= TAIL_GATE_FLOOR_DB)
             sc = score_from_compare(res["hw"], sub_gated=sub_gated)
             sc["sub_hw_above_floor_db"] = round(sub_rel, 2) if sub_rel is not None else None
+            if phase == "tail":
+                sc["tail_hw_above_floor_db"] = tail_hw_rel
+                sc["tail_vst_above_floor_db"] = tail_vst_rel
+                sc["tail_gated"] = bool(tail_gated)
+                if tail_gated:
+                    sc["composite_ungated"] = sc["composite"]
+                    sc["composite"] = 100.0
             extra = {}
             if lfo_vcf:
                 hseg = hw[int(round(h0 * sr)): int(round(h1 * sr))]
@@ -635,6 +666,7 @@ def main() -> int:
               "wave_corr", "spectral_correlation", "bands_mean_abs_db",
               "sub_hw_above_floor_db", "sub_delta_db", "sub_gated", "rms_delta_db", "peak_delta_db",
               "esr_db", "centroid_delta_hz", "centroid_oct_est", "composite",
+              "tail_hw_above_floor_db", "tail_vst_above_floor_db", "tail_gated", "composite_ungated",
               "frames_cent_hw_frames", "frames_cent_hw_p05_hz", "frames_cent_hw_p50_hz", "frames_cent_hw_p95_hz",
               "frames_cent_vst_frames", "frames_cent_vst_p05_hz", "frames_cent_vst_p50_hz", "frames_cent_vst_p95_hz",
               "error"]
@@ -656,6 +688,7 @@ def main() -> int:
     md.append("- `lut_mod_delay_26214`: se compara la toma corregida de fixups5 (`pro800_fixups5_20261224`, CC 14-bit reales, Mod Delay sobre el vibrato VIB LFO2 a 33 Hz) en vez de la toma de campana, que envio CC28=32768 por CC de 7 bits (HW &0x7F=0 -> LFO fast 0.145 Hz) con los switches Freq|Filter|PW ON: el LFO libre tiene fase arbitraria al note-on. `vst_parity.py` sigue reconstruyendo CC28&0x7F=0 y los switches persistentes para las demas tomas de campana.")
     md.append("- Score compuesto = 0.40·espectro(bandas) + 0.20·correlación envolvente + 0.20·nivel(RMS/peak) + 0.20·ESR.")
     md.append(f"  Compuerta de la banda `sub`: si el sub del hardware está a ≤{SUB_GATE_FLOOR_DB:.0f} dB del piso de silencio medido (`base_silence_floor` vía `bands5Db.sub` con `--no-align`), su diferencia cuenta como 0 en `bands_mean_abs_db`/`spec_score` (media de 5 bandas); el sub queda como diagnóstico (`sub_hw_above_floor_db`, `sub_delta_db`, `sub_gated`).")
+    md.append(f"  Compuerta de cola casi silenciosa (`sysex_tail`): si el RMS de la cola HW y del VST están ambos a ≤{TAIL_GATE_FLOOR_DB:.0f} dB del RMS medido del piso (`base_silence_floor`), el `composite` de esa fila se neutraliza a 100 y sus métricas quedan como diagnóstico (`tail_hw_above_floor_db`, `tail_vst_above_floor_db`, `tail_gated`, `composite_ungated`).")
     md.append("  (El CLI expone 5 bandas; el centroide se informa en Hz y en octavas estimadas.)")
     md.append("")
     if missing:
@@ -722,6 +755,23 @@ def main() -> int:
         phase = "isolated" if r["block"] == "isolated" else r["block"].split("_", 1)[1]
         en_score = "no" if r.get("sub_gated") else "sí"
         md.append(f"| {r['preset_id']} | {phase} | {r.get('sub_hw_above_floor_db', '—')} | {r.get('sub_delta_db', '—')} | {en_score} |")
+    md.append("")
+    md.append(f"## Cola casi silenciosa: compuerta de piso (HW y VST a ≤{TAIL_GATE_FLOOR_DB:.0f} dB del piso)")
+    md.append("")
+    tail_rows = [r for r in ok_rows if r.get("tail_hw_above_floor_db") is not None]
+    tail_gate_rows = [r for r in tail_rows if r.get("tail_gated")]
+    floor_txt = f"{floor_rms_db:.2f} dBFS" if floor_rms_db is not None else "no disponible"
+    md.append(f"- Piso de silencio medido (`base_silence_floor`): RMS {floor_txt}.")
+    md.append(f"- Colas con `tail_gated`: {len(tail_gate_rows)}/{len(tail_rows)}. En esas filas el `composite` final es 100; el resto de columnas y el `composite_ungated` son diagnóstico.")
+    md.append("")
+    md.append("| ID | Cola HW−piso dB | Cola VST−piso dB | Composite sin gate | Composite final | Spec | Env | Level | ESR | RMS Δ dB | Peak Δ dB | Bandas medias dB |")
+    md.append("|---|---|---|---|---|---|---|---|---|---|---|---|")
+    for r in tail_gate_rows:
+        md.append(f"| {r['preset_id']} | {r['tail_hw_above_floor_db']} | {r['tail_vst_above_floor_db']} | {r.get('composite_ungated', '—')} | "
+                  f"{r['composite']} | {r['spec_score']} | {r['env_score']} | {r['level_score']} | {r['esr_score']} | "
+                  f"{r['rms_delta_db']} | {r['peak_delta_db']} | {r['bands_mean_abs_db']} |")
+    if not tail_gate_rows:
+        md.append("| — | — | — | — | — | — | — | — | — | — | — | — |")
     md.append("")
     md.append("## Brillo modulado con LFO→VCF: centroide por frames (p05/p50/p95)")
     md.append("")
