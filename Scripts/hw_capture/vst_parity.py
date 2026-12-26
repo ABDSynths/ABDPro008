@@ -38,13 +38,21 @@ FRAME_CENT_ACTIVE_REL = 0.01  # -40 dB respecto al frame de mayor RMS
 # Compuerta de la banda sub: si el sub del HW esta a <= 10 dB del piso de silencio medido,
 # su diferencia no penaliza el score (se conserva como diagnostico).
 SUB_GATE_FLOOR_DB = 10.0
+# Medida local de bands5Db.sub (20-120 Hz) replicando el STFT del CLI: Hann 4096/hop 2048,
+# potencia media por bin, recorte +-60 dB. El piso se analiza una sola vez y se reutiliza.
+SUB_BAND_LO_HZ = 20.0
+SUB_BAND_HI_HZ = 120.0
+SUB_BAND_NFFT = 4096
+SUB_BAND_HOP = 2048
+SUB_BAND_CLAMP_DB = 60.0
 # Compuerta de cola casi silenciosa (sysex_tail): si HW y VST estan ambos a <= 10 dB
 # del piso de silencio medido, el composite de la cola se neutraliza a 100 y las
 # metricas originales quedan como diagnostico.
 TAIL_GATE_FLOOR_DB = 10.0
 
-# Mapa kSpecs(posicion) -> indice real de parametro VST (vst3 inspect, build #816)
-POS_TO_VST = [0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16, 19, 20, 21, 22, 23, 24, 25, 26, 27, 28, 29, 32, 33, 34, 35, 36, 37, 38, 39, 40, 41, 42, 43, 44, 45, 46, 47, 48, 49, 50, 54, 55, 56, 57, 58, 59, 60, 68, 69, 70, 71, 72, 17, 18, 61, 62, 51, 52, 73, 74, 75, 76, 63, 53, 64, 65, 66, 30, 77, 78, 79, 80, 81, 31, 67, 82]
+# Mapa kSpecs(posicion) -> indice real de parametro VST (vst3 inspect, build #816).
+# El plugin actual expone los 83 parametros en el mismo orden que kSpecs (identidad).
+POS_TO_VST = list(range(83))
 
 
 def _v(pos: int) -> int:
@@ -64,6 +72,13 @@ def st(pos: int, state: int) -> float:
     lo, hi = STEP_RANGES[pos]
     state = max(lo, min(hi, int(state)))
     return (state - lo + 0.25) / (hi - lo + 1)
+
+
+def step_state(params: dict[int, float], pos: int) -> int:
+    """Estado discreto actual de un parametro stepped (inversa de st)."""
+    lo, hi = STEP_RANGES[pos]
+    raw = float(params.get(_v(pos), st(pos, lo)))
+    return int(round(raw * (hi - lo + 1) - 0.25 - lo))
 
 
 # CC -> (posicion kSpecs, tipo)
@@ -105,8 +120,7 @@ def set_cc(params: dict[int, float], cc: int, val: int) -> None:
         pass
     elif kind in ("lfo_dest_freq", "lfo_dest_filter", "lfo_dest_pw"):
         bit = {"lfo_dest_freq": 1, "lfo_dest_filter": 2, "lfo_dest_pw": 4}[kind]
-        lo, hi = STEP_RANGES[46]
-        cur = int(round(params.get(idx, st(46, lo)) * (hi - lo + 1) - 0.25 - lo))
+        cur = step_state(params, 46)
         cur = (cur & ~bit) | (bit if val >= 64 else 0)
         params[idx] = st(46, cur)
         mask = cur & 24
@@ -303,7 +317,7 @@ def score_from_compare(hw: dict, sub_gated: bool = False) -> dict:
     peak_d = abs(float(time.get("peakDeltaDb", 30.0)))
     level_score = max(0.0, 100.0 - 20.0 * (rms_d + peak_d) / 2.0)
     esr = float(hw.get("esrDb", 30.0))
-    esr_score = max(0.0, 100.0 - 10.0 * esr)
+    esr_score = max(0.0, min(100.0, 100.0 - 10.0 * esr))
     # centroid en octavas (aprox: usa delta Hz relativo a banda media 1 kHz si no hay centroide ref)
     cd = spectral.get("spectralCentroidDeltaHz")
     cent_oct = abs(math.log2((1000.0 + float(cd)) / 1000.0)) if cd is not None and (1000.0 + float(cd)) > 0 else None
@@ -320,11 +334,16 @@ def score_from_compare(hw: dict, sub_gated: bool = False) -> dict:
             "composite": round(comp, 1)}
 
 
+def _mono_f64(a: np.ndarray) -> np.ndarray:
+    x = np.asarray(a, dtype=np.float64)
+    if x.ndim > 1:
+        x = x.mean(axis=1)
+    return x
+
+
 def frame_centroid_percentiles(a: np.ndarray, sr: int) -> dict | None:
     """Centroide de magnitud por frames activos (Hann 4096, hop 2048); devuelve n, p05, p50, p95 en Hz."""
-    if a.ndim > 1:
-        a = a.mean(axis=1)
-    a = np.asarray(a, dtype=np.float64)
+    a = _mono_f64(a)
     n, hop = FRAME_CENT_N, FRAME_CENT_HOP
     if a.size < n:
         return None
@@ -350,11 +369,8 @@ def frame_centroid_percentiles(a: np.ndarray, sr: int) -> dict | None:
 
 
 def lfo_to_vcf(params: dict[int, float]) -> bool:
-    """True si el destino LFO incluye Filter (idx50, bit 2) y LFO Amount (idx44) > 0."""
-    lo, hi = STEP_RANGES[46]
-    raw = float(params.get(_v(46), st(46, lo)))
-    state = int(round(raw * (hi - lo + 1) - 0.25 - lo))
-    return bool(state & 2) and float(params.get(_v(40), 0.0)) > 0.0
+    """True si LFO Destination (idx46) incluye Filter (bit 2) y LFO Amount (idx40) > 0."""
+    return bool(step_state(params, 46) & 2) and float(params.get(_v(40), 0.0)) > 0.0
 
 
 def frame_fields(hw_fc: dict | None, vst_fc: dict | None) -> dict:
@@ -368,10 +384,30 @@ def frame_fields(hw_fc: dict | None, vst_fc: dict | None) -> dict:
     return out
 
 
-def sub_above_floor(hw_wav: pathlib.Path, floor_wav: pathlib.Path | None) -> float | None:
-    """Nivel de la banda sub del HW sobre el piso de silencio medido (dB), con bands5Db del CLI."""
+def floor_sub_profile(floor_wav: pathlib.Path | None) -> dict | None:
+    """Perfil del piso para bands5Db.sub: potencia de sub por frame (prefijo acumulado)."""
     if floor_wav is None or not pathlib.Path(floor_wav).is_file():
         return None
+    a, sr = sf.read(str(floor_wav), dtype="float32")
+    x = _mono_f64(a)
+    n, hop = SUB_BAND_NFFT, SUB_BAND_HOP
+    if len(x) < n:
+        return None
+    win = np.hanning(n)
+    freqs = np.fft.rfftfreq(n, 1.0 / float(sr))
+    mask = (freqs >= SUB_BAND_LO_HZ) & (freqs <= SUB_BAND_HI_HZ)
+    per_frame = []
+    for s in range(0, len(x) - n + 1, hop):
+        X = np.fft.rfft(x[s:s + n] * win)
+        per_frame.append(float(np.sum(np.abs(X)[mask] ** 2)))
+    if not per_frame:
+        return None
+    return {"sr": int(round(sr)), "n_samples": len(x), "path": pathlib.Path(floor_wav),
+            "win": win, "mask": mask, "prefix": np.cumsum(np.asarray(per_frame, dtype=np.float64))}
+
+
+def _sub_above_floor_cli(hw_wav: pathlib.Path, floor_wav: pathlib.Path) -> float | None:
+    """Fallback por CLI si el piso y la toma tienen sample rate distinto."""
     cmd = [str(CLI), "compare", "--ref", str(floor_wav), "--cand", str(hw_wav),
            "--no-align", "--format", "json", "--fail-on", "none"]
     r = subprocess.run(cmd, capture_output=True, text=True, timeout=180)
@@ -385,6 +421,33 @@ def sub_above_floor(hw_wav: pathlib.Path, floor_wav: pathlib.Path | None) -> flo
         return None
     sub = hw.get("spectral", {}).get("bands5Db", {}).get("sub")
     return float(sub) if sub is not None else None
+
+
+def sub_above_floor(hw_audio: np.ndarray, sr: float, floor_profile: dict | None,
+                    hw_wav: pathlib.Path | None = None) -> float | None:
+    """Nivel de la banda sub (20-120 Hz) sobre el piso, sin lanzar un compare por toma."""
+    if floor_profile is None:
+        return None
+    if int(round(sr)) != floor_profile["sr"]:
+        return _sub_above_floor_cli(hw_wav, floor_profile["path"]) if hw_wav is not None else None
+    x = _mono_f64(hw_audio)
+    n = min(len(x), floor_profile["n_samples"])
+    nfft, hop = SUB_BAND_NFFT, SUB_BAND_HOP
+    if n < nfft:
+        return None
+    acc = None
+    frames = 0
+    for s in range(0, n - nfft + 1, hop):
+        X = np.fft.rfft(x[s:s + nfft] * floor_profile["win"])
+        p = np.abs(X) ** 2
+        acc = p if acc is None else acc + p
+        frames += 1
+    if acc is None or frames > len(floor_profile["prefix"]):
+        return None
+    p_hw = float(np.sum((acc / frames)[floor_profile["mask"]]))
+    p_floor = float(floor_profile["prefix"][frames - 1]) / frames
+    v = 10.0 * math.log10(max(p_hw, 1e-30) / max(p_floor, 1e-30))
+    return float(np.clip(v, -SUB_BAND_CLAMP_DB, SUB_BAND_CLAMP_DB))
 
 
 def run_compare(ref_wav: pathlib.Path, note: int, params: dict[int, float], velocity: int = 100) -> dict:
@@ -504,6 +567,7 @@ def main() -> int:
     floor_take = next((t for t in man.get("takes", []) if t.get("id") == "base_silence_floor"), None)
     floor_wav = (campaign / floor_take["wav"]) if floor_take else None
     floor_rms_db = rms_dbfs(sf.read(str(floor_wav), dtype="float32")[0]) if floor_wav and floor_wav.is_file() else None
+    floor_profile = floor_sub_profile(floor_wav)
     lfo_sw = campaign_lfo_switch_states(man)
     takes = {t["id"]: {**t, "_dir": campaign, "_lfo_sw": lfo_sw.get(t["id"])} for t in man["takes"]}
     # Tomas corregidas (fixups5) para ids de campana con receta defectuosa.
@@ -563,23 +627,22 @@ def main() -> int:
         if "error" in res:
             rows.append({"preset_id": tid, "preset_name": tid, "block": "isolated", "error": res["error"]})
             continue
-        sub_rel = sub_above_floor(rec["_dir"] / rec["wav"], floor_wav)
+        sub_rel = sub_above_floor(a, sr, floor_profile, rec["_dir"] / rec["wav"])
         sub_gated = sub_rel is not None and sub_rel <= SUB_GATE_FLOOR_DB
         sc = score_from_compare(res["hw"], sub_gated=sub_gated)
         sc["sub_hw_above_floor_db"] = round(sub_rel, 2) if sub_rel is not None else None
         extra = {}
         if lfo_to_vcf(params):
-            hw_a, hw_sr = sf.read(str(rec["_dir"] / rec["wav"]), dtype="float32")
-            if hw_a.ndim > 1:
-                hw_a = hw_a.mean(axis=1)
+            hw_a = _mono_f64(a)
+            hw_sr = int(round(sr))
             _, _, t_on, t_off = pick_sustained_note(rec.get("events") or [])
             hold = max(0.05, t_off - t_on)
             hw_body = hw_a[int(round(t_on * hw_sr)): int(round(t_off * hw_sr))]
             vst_wav = tmp / f"{tid}_vst_lfo.wav"
-            rr = render_vst_wav(vst_wav, int(note), int(vel), params, hold, hold, int(round(hw_sr)))
+            rr = render_vst_wav(vst_wav, int(note), int(vel), params, hold, hold, hw_sr)
             if "error" not in rr:
                 va, vsr = sf.read(str(vst_wav), dtype="float32")
-                extra = frame_fields(frame_centroid_percentiles(hw_body, int(round(hw_sr))),
+                extra = frame_fields(frame_centroid_percentiles(hw_body, hw_sr),
                                      frame_centroid_percentiles(va, int(round(vsr))))
         rows.append({"preset_id": tid, "preset_name": tid, "block": "isolated", **sc, **extra})
 
@@ -633,7 +696,8 @@ def main() -> int:
             if "error" in res:
                 rows.append({"preset_id": tid, "preset_name": pname, "block": block, "error": res["error"]})
                 continue
-            sub_rel = sub_above_floor(hw_seg, floor_wav)
+            hseg = hw[int(round(h0 * sr)): int(round(h1 * sr))]
+            sub_rel = sub_above_floor(hseg, sr, floor_profile, hw_seg)
             sub_gated = sub_rel is not None and sub_rel <= SUB_GATE_FLOOR_DB
             tail_hw_rel = tail_vst_rel = None
             tail_gated = False
@@ -654,7 +718,6 @@ def main() -> int:
                     sc["composite"] = 100.0
             extra = {}
             if lfo_vcf:
-                hseg = hw[int(round(h0 * sr)): int(round(h1 * sr))]
                 vseg = va[int(round(r0 * vsr)): int(round(r1 * vsr))]
                 extra = frame_fields(frame_centroid_percentiles(hseg, int(round(sr))),
                                      frame_centroid_percentiles(vseg, int(round(vsr))))
@@ -687,7 +750,7 @@ def main() -> int:
     md.append("- `lut_lfo_amt_filter_57343`: toma de fixups5 (`pro800_fixups5_20261224`, LFO→VCF con LFO Amount 14-bit real u=0.875, filtro y resonancia fijos) incluida en las tomas aisladas para ejercitar `lfoFilterOct` en u=0.875, tramo que la campaña original no cubre.")
     md.append("- `lut_mod_delay_26214`: se compara la toma corregida de fixups5 (`pro800_fixups5_20261224`, CC 14-bit reales, Mod Delay sobre el vibrato VIB LFO2 a 33 Hz) en vez de la toma de campana, que envio CC28=32768 por CC de 7 bits (HW &0x7F=0 -> LFO fast 0.145 Hz) con los switches Freq|Filter|PW ON: el LFO libre tiene fase arbitraria al note-on. `vst_parity.py` sigue reconstruyendo CC28&0x7F=0 y los switches persistentes para las demas tomas de campana.")
     md.append("- Score compuesto = 0.40·espectro(bandas) + 0.20·correlación envolvente + 0.20·nivel(RMS/peak) + 0.20·ESR.")
-    md.append(f"  Compuerta de la banda `sub`: si el sub del hardware está a ≤{SUB_GATE_FLOOR_DB:.0f} dB del piso de silencio medido (`base_silence_floor` vía `bands5Db.sub` con `--no-align`), su diferencia cuenta como 0 en `bands_mean_abs_db`/`spec_score` (media de 5 bandas); el sub queda como diagnóstico (`sub_hw_above_floor_db`, `sub_delta_db`, `sub_gated`).")
+    md.append(f"  Compuerta de la banda `sub`: si el sub del hardware está a ≤{SUB_GATE_FLOOR_DB:.0f} dB del piso de silencio medido (`base_silence_floor`, `bands5Db.sub` 20–120 Hz: STFT Hann 4096/hop 2048 con potencia media, recorte ±{SUB_BAND_CLAMP_DB:.0f} dB; el piso se precalcula una vez con `floor_sub_profile` y se reutiliza por prefijo de frames), su diferencia cuenta como 0 en `bands_mean_abs_db`/`spec_score` (media de 5 bandas); el sub queda como diagnóstico (`sub_hw_above_floor_db`, `sub_delta_db`, `sub_gated`).")
     md.append(f"  Compuerta de cola casi silenciosa (`sysex_tail`): si el RMS de la cola HW y del VST están ambos a ≤{TAIL_GATE_FLOOR_DB:.0f} dB del RMS medido del piso (`base_silence_floor`), el `composite` de esa fila se neutraliza a 100 y sus métricas quedan como diagnóstico (`tail_hw_above_floor_db`, `tail_vst_above_floor_db`, `tail_gated`, `composite_ungated`).")
     md.append("  (El CLI expone 5 bandas; el centroide se informa en Hz y en octavas estimadas.)")
     md.append("")
@@ -775,7 +838,7 @@ def main() -> int:
     md.append("")
     md.append("## Brillo modulado con LFO→VCF: centroide por frames (p05/p50/p95)")
     md.append("")
-    md.append("- Tomas con LFO→VCF: destino LFO con bit Filter activo (idx50, estado & 2) y LFO Amount > 0 (idx44), segun los parametros reconstruidos de cada toma.")
+    md.append("- Tomas con LFO→VCF: destino LFO con bit Filter activo (idx46, estado & 2) y LFO Amount > 0 (idx40), segun los parametros reconstruidos de cada toma.")
     md.append(f"- Metrica: centroide de magnitud por frame con ventana Hann de {FRAME_CENT_N} muestras y hop {FRAME_CENT_HOP}; solo frames activos (RMS >= {FRAME_CENT_ACTIVE_REL:.0%} del maximo, -40 dB) con el mismo peso por frame; percentiles p05/p50/p95 en Hz.")
     md.append("- Ventana: cuerpo note-on..note-off en tomas aisladas; ataque/sostenido/cola en SysEx (las mismas ventanas de la comparacion). El `Centroid Δ Hz` del CLI queda como control global secundario.")
     md.append("")
