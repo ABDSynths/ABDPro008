@@ -17,7 +17,7 @@ if exist "node_modules\.bin\vite.cmd" set "VITE_BIN=node_modules\.bin\vite.cmd"
 if not defined VITE_BIN if exist "WebUI\node_modules\.bin\vite.cmd" set "VITE_BIN=WebUI\node_modules\.bin\vite.cmd"
 if not defined VITE_BIN if exist "..\node_modules\.bin\vite.cmd" set "VITE_BIN=..\node_modules\.bin\vite.cmd"
 if not defined VITE_BIN (
-    echo [ERROR] vite.cmd not found. Run pnpm install from D:\desarrollos\ABDSynths.
+    echo [ERROR] vite.cmd not found. Run pnpm install from the parent workspace directory.
     pause
     exit /b 1
 )

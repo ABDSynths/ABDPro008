@@ -1,6 +1,6 @@
 {
   "name": "abdpro008",
-  "version": "0.1.0",
+  "version": "0.3.1",
   "description": "ABDPro008 — 8-Voice Analog Polysynth (Behringer Pro-800 / Sequential Prophet-600)",
   "type": "module",
   "scripts": {
