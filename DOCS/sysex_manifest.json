@@ -1,0 +1,42 @@
+{
+  "schemaVersion": "1.0.0",
+  "productId": "abdpro008",
+  "files": [
+    {
+      "path": "DOCS/Behringer_Pro-800_Factory_Presets.syx",
+      "sizeBytes": 20166,
+      "sha256": "bd759a19cb37e46394845bc5e34622fd24735c251a300f7a79076ad4296bf15e",
+      "origin": "Behringer Pro-800 Factory Presets"
+    },
+    {
+      "path": "DOCS/PRO-800_Presets_v1-4-4.syx/PRO-800_Presets_v1.4.4.syx",
+      "sizeBytes": 21000,
+      "sha256": "d0de5f897236e906b532c0f780c40d0b506f1c8b6bfa7e6a1f62bcef03dc99fb",
+      "origin": "Behringer Pro-800 Firmware v1.4.4 Presets"
+    },
+    {
+      "path": "DOCS/pro800-main/patches/pro800-100-12TET.syx",
+      "sizeBytes": 191,
+      "sha256": "6974f74c45409c3464ec6642ff51798a89d2f77be4574a4a4f81de0cca82d014",
+      "origin": "pro800-main microtuning 12TET"
+    },
+    {
+      "path": "DOCS/pro800-main/patches/pro800-101-Meantone.syx",
+      "sizeBytes": 194,
+      "sha256": "59492bc55f259de65bb606936e9ade17aa413fa838fba9b623addaee391574be",
+      "origin": "pro800-main microtuning Meantone"
+    },
+    {
+      "path": "DOCS/pro800-main/patches/pro800-102-Pythagorean.syx",
+      "sizeBytes": 198,
+      "sha256": "ae64f6fe16826fff260f9b881015c217e6932fd2c78a2f5b124dea088b8e59f8",
+      "origin": "pro800-main microtuning Pythagorean"
+    },
+    {
+      "path": "DOCS/pro800-main/patches/pro800-103-Werckmeister.syx",
+      "sizeBytes": 199,
+      "sha256": "5a6a483803767e316440585fd85908d904b8361c12137d971923d6036f219766",
+      "origin": "pro800-main microtuning Werckmeister"
+    }
+  ]
+}
