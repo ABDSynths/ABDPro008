@@ -1,0 +1,15 @@
+{
+  "schemaVersion": 1,
+  "engineId": "pro800_synth",
+  "rmsL": 0.10048567,
+  "rmsR": 0.10237379,
+  "peakL": 0.41743505,
+  "peakR": 0.41083062,
+  "dcL": 0.00002180,
+  "dcR": 0.00001725,
+  "lowBandRms": 0.05591109,
+  "midBandRms": 0.07149835,
+  "highBandRms": 0.02375738,
+  "zeroCrossRate": 0.03651389,
+  "nanInfCount": 0
+}

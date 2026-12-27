@@ -1,0 +1,8 @@
+{
+  "schema": "abd.wasmBuildMeta.v1",
+  "productId": "abdpro008",
+  "wasmFile": "WebUI/public/wasm/abdpro008_dsp.wasm",
+  "wasmSha256": "823282f474d321b79b08a01e7ff3e79761d388cea816e25bdb1281729432abe5",
+  "dspSourcesSha256": "3661593b9075d7393156578252c8820e84a0a50c4ebce00dab12a8baf5592836",
+  "sharedCommit": "00078c9d"
+}

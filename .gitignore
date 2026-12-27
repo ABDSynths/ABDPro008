@@ -1,0 +1,61 @@
+# Build artifacts
+build/
+build-*/
+build_*/
+build_headless/
+build_tests/
+out/
+wasm/build/
+wasm/build_wasm/
+WebUI/dist/
+
+# Binaries and intermediates
+*.exe
+*.dll
+*.lib
+*.pdb
+*.ilk
+*.exp
+*.obj
+*.clap
+*.vst3
+
+# Dependencies
+node_modules/
+/JUCE/
+
+# User banks / generated logs
+Banks/
+ExtractedBanks/
+logs/
+*.log
+*.tmp
+nul
+
+# IDE / OS
+.vs/
+*.user
+*.suo
+.DS_Store
+Thumbs.db
+.idea/
+.vscode/
+
+# Test / QA artifacts
+coverage/
+tmp/
+temp/
+.playwright-mcp/
+
+# Capturas de hardware (WAVs 96 kHz, varios GB)
+hw_captures/
+*.wav
+*.aif
+*.aiff
+
+# Build & local tool caches
+build*/
+.codebase-memory/
+.freebuff/
+__pycache__/
+*.pyc

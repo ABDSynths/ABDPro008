@@ -1,0 +1,13 @@
+set(ABDPRO008_ENGINE_SOURCES
+    "${CMAKE_CURRENT_LIST_DIR}/Source/Dsp/Pro008Voice.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/Source/Dsp/Pro008Engine.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/Source/Dsp/Pro008EngineMidi.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/Source/Dsp/Pro008SysExCodec.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/Source/Plugin/Pro008PluginAdapter.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/Source/Plugin/Pro008PluginRpc.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/Source/Plugin/Pro008FxRpc.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../ABDShared/Code/DspEffects/PolymorphicFxChassis.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../ABDShared/Code/DspEffects/PolymorphicFxChassisProcess.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../ABDShared/Code/DspEffects/PolymorphicFxChassisParams.cpp"
+    "${CMAKE_CURRENT_LIST_DIR}/../ABDShared/Code/DspEffects/PolymorphicFxChassisJson.cpp"
+)
