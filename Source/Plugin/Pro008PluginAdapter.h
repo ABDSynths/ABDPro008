@@ -12,7 +12,7 @@
 
 #include <Core/ScopeFrameSerializer.h>
 #include <Core/ScopeTap.h>
-#include <SynthCore/DiagnosticSignalProbe.h>
+#include <DiagnosticProbe/DiagnosticSignalProbe.h>
 #include <SynthCore/FlatParamStore.h>
 #include <SynthCore/MidiClockFollower.h>
 

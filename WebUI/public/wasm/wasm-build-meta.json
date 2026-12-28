@@ -3,6 +3,6 @@
   "productId": "abdpro008",
   "wasmFile": "WebUI/public/wasm/abdpro008_dsp.wasm",
   "wasmSha256": "823282f474d321b79b08a01e7ff3e79761d388cea816e25bdb1281729432abe5",
-  "dspSourcesSha256": "20b7302a6b815b59b1385711df72f7ed00e0f48e088e6e267f28a447e0756e0d",
-  "sharedCommit": "0a059c13"
+  "dspSourcesSha256": "bb6dc4cc7539fe808b259f64214f235579a185b46dcaaf16034eca5ef30e55d1",
+  "sharedCommit": "7f1a81fd"
 }
