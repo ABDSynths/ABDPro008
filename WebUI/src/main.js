@@ -104,7 +104,7 @@ export function mountStandalonePro008(rootEl, options = {}) {
     navBar: {
       brand: BRAND, brandPosition: 'tabs', locale, menus: buildPro008NavMenus(),
       rightSlot: hud.el, enableGlobalShortcuts: true, activeValues: { setThemeFamily: activeFamily, switchLocale: locale },
-      aboutDialog: { appName: t('navbar.aboutTitle'), subtitle: t('navbar.aboutSubtitle'), version: '0.2.0', repo: 'ajabadia/ABDPro008', imageSrc: './assets/models/behringer-pro800.webp' },
+      aboutDialog: { appName: t('navbar.aboutTitle'), subtitle: t('navbar.aboutSubtitle'), version: '0.2.0', repo: 'ABDSynths/ABDPro008', imageSrc: './assets/models/behringer-pro800.webp' },
       onAction: handleMenuAction,
     },
     onThemeChange: (id, pol) => { document.body?.setAttribute('data-theme', id); hud.setPolarity(pol); },
